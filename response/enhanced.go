@@ -2,6 +2,7 @@ package response
 
 import (
 	"fmt"
+	"reflect"
 )
 
 const (
@@ -139,6 +140,9 @@ type Responses struct {
 	FailBackendTransaction       *Response
 	FailBackendTimeout           *Response
 	FailRcptCmd                  *Response
+	FailXClientNotAuthorized     *Response
+	FailXClientAlreadyReceived   *Response
+	FailXClientInTransaction     *Response
 
 	// The 400's
 	ErrorTooManyRecipients *Response
@@ -174,6 +178,27 @@ func init() {
 		BasicCode:    503,
 		Class:        ClassPermanentFailure,
 		Comment:      "Error: nested MAIL command",
+	}
+
+	Canned.FailXClientNotAuthorized = &Response{
+		EnhancedCode: OtherOrUndefinedSecurityStatus,
+		BasicCode:    550,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: insufficient authorization",
+	}
+
+	Canned.FailXClientAlreadyReceived = &Response{
+		EnhancedCode: InvalidCommand,
+		BasicCode:    503,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: XCLIENT already received",
+	}
+
+	Canned.FailXClientInTransaction = &Response{
+		EnhancedCode: InvalidCommand,
+		BasicCode:    503,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: MAIL transaction in progress",
 	}
 
 	Canned.SuccessMailCmd = &Response{
@@ -359,6 +384,22 @@ func init() {
 		Comment:      "User unknown in local recipient table",
 	}
 
+	// Render every canned response now. They are shared by all connections, so
+	// String() has to stay a pure read to be safe to call from all of them.
+	Canned.prerender()
+}
+
+// prerender renders the text of each response in r and stores it, so that
+// String() never has to write to a response that is shared between goroutines.
+// It walks the struct, so a response that gets added to Responses is covered
+// without having to be listed here.
+func (r *Responses) prerender() {
+	v := reflect.ValueOf(r).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		if resp, ok := v.Field(i).Interface().(*Response); ok && resp != nil {
+			resp.cached = resp.render()
+		}
+	}
 }
 
 // DefaultMap contains defined default codes (RfC 3463)
@@ -403,6 +444,7 @@ const (
 	ConversionRequiredButNotSupported       = ".6.3"
 	ConversionWithLossPerformed             = ".6.4"
 	ConversionFailed                        = ".6.5"
+	OtherOrUndefinedSecurityStatus          = ".7.0"
 )
 
 var defaultTexts = struct {
@@ -441,14 +483,21 @@ func (e EnhancedStatusCode) String() string {
 	return fmt.Sprintf("%d%s", e.Class, e.SubjectDetailCode)
 }
 
-// String returns a custom Response as a string
+// String returns the Response as a string, ready to be sent to the client.
+//
+// String never writes to the receiver, it's safe to call on a Response that is
+// shared between goroutines. The Canned responses were rendered once in init()
+// and are only read here; a Response built elsewhere is rendered on each call.
 func (r *Response) String() string {
-
 	if r.cached != "" {
 		return r.cached
 	}
+	return r.render()
+}
+
+// render builds the text of the response from its fields
+func (r *Response) render() string {
 	if r.EnhancedCode == "" {
-		r.cached = r.Comment
 		return r.Comment
 	}
 
@@ -471,8 +520,7 @@ func (r *Response) String() string {
 	if r.BasicCode == 0 {
 		basicCode = getBasicStatusCode(e)
 	}
-	r.cached = fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
-	return r.cached
+	return fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
 }
 
 // getBasicStatusCode gets the basic status code from codeMap, or fallback code if not mapped

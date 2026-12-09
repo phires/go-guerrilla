@@ -267,6 +267,41 @@ For such purposes as load balancing, terminating TLS early,
  want to use older TLS/SSL versions), 
  it is possible to [use NGINX as a proxy](https://github.com/phires/go-guerrilla/wiki/Using-Nginx-as-a-proxy).
 
+When go-guerrilla sits behind nginx, or any other proxy that speaks the
+[XCLIENT](https://www.postfix.org/XCLIENT_README.html) extension, set `"xclient_on": true`
+on that server so the proxy can pass on the real client's IP address and HELO name.
+Whatever a peer sends in XCLIENT ends up in the `Received` header, the logs and any SPF
+check, so the command is only honoured once per connection, outside a mail transaction,
+and only with a syntactically valid address. Restrict the peers that may use it with
+`"xclient_authorized_hosts": ["10.0.0.5", "192.0.2.0/24"]` (IP addresses or CIDR networks,
+the equivalent of Postfix's `smtpd_authorized_xclient_hosts`). With that list empty, every
+peer that can reach the server may use XCLIENT, so make sure such a server is only
+reachable through the proxy.
+
+The same goes for a load balancer that speaks the
+[PROXY protocol](https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt) (v1), such as
+HAProxy: set `"proxyon": true` on that server and it takes the client's IP address from the
+PROXY header that starts each connection. Restrict the peers that may send that header with
+`"proxy_authorized_hosts": ["10.0.0.5", "192.0.2.0/24"]`; a connection from any other peer
+is closed before its header is read. With that list empty, the header is accepted from every
+peer that can reach the server.
+
+When both are enabled on one server, `xclient_authorized_hosts` is matched against the
+address from the PROXY header only if `proxy_authorized_hosts` is set, that is, only if the
+header came from a proxy you listed. Otherwise it is matched against the address of the
+connecting peer itself, so that an unverified PROXY header cannot be used to pass as an
+authorized XCLIENT host.
+
+> **Deprecated: `xclient_on` or `proxyon` without a list of authorized hosts.**
+> Leaving `xclient_authorized_hosts` or `proxy_authorized_hosts` empty still lets every peer
+> use XCLIENT or send a PROXY header, so that existing configurations keep working. The
+> server logs a `DEPRECATED` warning for it at startup and on every config reload.
+> **An upcoming release will turn this around: an empty list will mean that no peer is
+> authorized**, and a server configured this way will stop accepting XCLIENT, or, with
+> `proxyon`, any connection at all. Add the lists now. If every peer really is meant to be
+> authorized, say so explicitly with `["0.0.0.0/0", "::/0"]`; that keeps working and
+> silences the warning.
+
 
 
 Credits

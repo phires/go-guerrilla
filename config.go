@@ -58,10 +58,43 @@ type ServerConfig struct {
 	// IsEnabled set to true to start the server, false will ignore it
 	IsEnabled bool `json:"is_enabled"`
 	// XClientOn when using a proxy such as Nginx, XCLIENT command is used to pass the
-	// original client's IP address & client's HELO
+	// original client's IP address & client's HELO.
+	// Whatever a peer passes via XCLIENT ends up in the Received header, the logs and
+	// any SPF check, so only enable this on a server that is reached exclusively through
+	// a trusted proxy, or restrict the peers that may use it with XClientAuthorizedHosts.
 	XClientOn bool `json:"xclient_on,omitempty"`
-	// Proxied when using a loadbalancer such as HAProxy, set to true to enable
+	// XClientAuthorizedHosts lists the peers that may use the XCLIENT command, as IP
+	// addresses or CIDR networks, e.g. "10.0.0.5", "192.0.2.0/24", "2001:db8::/32".
+	// Only used when XClientOn is set. When empty, every peer may use XCLIENT.
+	// This is the equivalent of Postfix's smtpd_authorized_xclient_hosts.
+	//
+	// DEPRECATION NOTICE: leaving this list empty while XClientOn is set is
+	// deprecated, the server logs a warning for it. An upcoming version will treat
+	// an empty list as "no peer may use XCLIENT". List your proxies here, or
+	// "0.0.0.0/0" and "::/0" if every peer is meant to be authorized.
+	//
+	// The list is matched against the address of the connecting peer. When ProxyOn
+	// is set as well, the address from the PROXY header is used instead - but only
+	// if that header came from a peer listed in ProxyAuthorizedHosts, since it is
+	// otherwise no more than a claim by whoever connected.
+	XClientAuthorizedHosts []string `json:"xclient_authorized_hosts,omitempty"`
+	// Proxied when using a loadbalancer such as HAProxy, set to true to enable.
+	// The server then expects every connection to start with a PROXY protocol (v1)
+	// header and takes the client's address from it. Like XCLIENT, that address ends
+	// up in the Received header, the logs and any SPF check, so only enable this on a
+	// server that is reached exclusively through the load balancer, or restrict the
+	// peers that may send the header with ProxyAuthorizedHosts.
 	ProxyOn bool `json:"proxyon,omitempty"`
+	// ProxyAuthorizedHosts lists the peers that may send a PROXY header, as IP
+	// addresses or CIDR networks, e.g. "10.0.0.5", "192.0.2.0/24", "2001:db8::/32".
+	// Only used when ProxyOn is set. A connection from any other peer is closed
+	// before its header is read. When empty, the header is accepted from every peer.
+	//
+	// DEPRECATION NOTICE: leaving this list empty while ProxyOn is set is
+	// deprecated, the server logs a warning for it. An upcoming version will treat
+	// an empty list as "no peer may send a PROXY header". List your load balancers
+	// here, or "0.0.0.0/0" and "::/0" if every peer is meant to be authorized.
+	ProxyAuthorizedHosts []string `json:"proxy_authorized_hosts,omitempty"`
 }
 
 type ServerTLSConfig struct {
@@ -473,6 +506,16 @@ func (sc *ServerConfig) Validate() error {
 		}
 		if _, err := tls.LoadX509KeyPair(sc.TLS.PublicKeyFile, sc.TLS.PrivateKeyFile); err != nil {
 			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %v", sc.ListenInterface, err))
+		}
+	}
+	for _, h := range sc.XClientAuthorizedHosts {
+		if _, err := parseIPOrPrefix(h); err != nil {
+			errs = append(errs, fmt.Errorf("xclient_authorized_hosts for [%s] must contain IP addresses or CIDR networks: %v", sc.ListenInterface, err))
+		}
+	}
+	for _, h := range sc.ProxyAuthorizedHosts {
+		if _, err := parseIPOrPrefix(h); err != nil {
+			errs = append(errs, fmt.Errorf("proxy_authorized_hosts for [%s] must contain IP addresses or CIDR networks: %v", sc.ListenInterface, err))
 		}
 	}
 	if len(errs) > 0 {

@@ -3,17 +3,17 @@ package backends
 import (
 	"bytes"
 	"compress/zlib"
-	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/phires/go-guerrilla/mail"
+	"github.com/phires/go-guerrilla/response"
 )
 
 // ----------------------------------------------------------------------------------
@@ -335,7 +335,28 @@ func (c *redisClient) redisConnection(redisInterface string) (err error) {
 	return nil
 }
 
+// disconnect closes the connection and forgets it, so that the next call to
+// redisConnection dials a new one. To be called whenever a command failed: the
+// connection may be dead for good (redis restarted, a failover, a network fault),
+// and holding on to it would fail every message until the daemon is restarted.
+func (c *redisClient) disconnect() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = nil
+	c.isConnected = false
+}
+
 type feedChan chan []interface{}
+
+// nextFeeder picks which of the n query batchers gets the next row, taking them
+// in turn. ok is false when there is no batcher to give the row to.
+func nextFeeder(counter *atomic.Uint64, n int) (index int, ok bool) {
+	if n <= 0 {
+		return 0, false
+	}
+	return int((counter.Add(1) - 1) % uint64(n)), true
+}
 
 // GuerrillaDbRedis is a specialized processor for Guerrilla mail. It is here as an example.
 // It's an example of a 'monolithic' processor.
@@ -407,6 +428,8 @@ func GuerrillaDbRedis() Decorator {
 	}))
 
 	var vals []interface{}
+	// counts the rows handed to the query batchers, to take the batchers in turn
+	var feederCounter atomic.Uint64
 	data := newCompressedData()
 
 	return func(p Processor) Processor {
@@ -459,6 +482,10 @@ func GuerrillaDbRedis() Decorator {
 					if doErr == nil {
 						body = "redis" // the backend system will know to look in redis for the message data
 						data.clear()   // blank
+					} else {
+						Log().WithError(doErr).Warn("Error while SETEX to redis")
+						// don't reuse the connection, dial a new one for the next message
+						redisClient.disconnect()
 					}
 				} else {
 					Log().WithError(redisErr).Warn("Error while connecting redis")
@@ -476,13 +503,15 @@ func GuerrillaDbRedis() Decorator {
 					e.RemoteIP,
 					trimToLimit(e.MailFrom.String(), 255),
 					e.TLS)
-				// give the values to a random query batcher
-				var index int
-				err = binary.Read(rand.Reader, binary.LittleEndian, &index)
-				if err != nil {
-					panic(err)
+				// Give the values to one of the query batchers, taking them in turn.
+				// This used to draw a random index with binary.Read into an int, which
+				// encoding/binary rejects ("invalid type *int"): the error was always
+				// set, so every single message ended in the panic that followed it.
+				index, ok := nextFeeder(&feederCounter, len(feeders))
+				if !ok {
+					Log().Error("GuerrillaRedisDB has no query batcher to save the email with")
+					return NewResult(response.Canned.FailBackendTransaction), StorageNotAvailable
 				}
-				index %= len(feeders)
 				feeders[index] <- vals
 				return p.Process(e, task)
 

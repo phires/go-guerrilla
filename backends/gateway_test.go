@@ -331,3 +331,136 @@ func TestGatewayStateRace(t *testing.T) {
 			gateway.State, "want", gateway.GetState())
 	}
 }
+
+// TestGatewayShutdownWithBusyWorker covers the second half of the shutdown
+// deadlock: stopWorkers used to send on unbuffered channels while Shutdown held
+// the gateway's mutex. A worker that is inside a processor does not read its
+// stop channel, so Shutdown - and every Initialize / Start / Shutdown queued up
+// behind the mutex - waited for as long as that processor ran. Shutdown now gives
+// the workers a grace period, reports ErrShutdownTimeout, and can be retried.
+func TestGatewayShutdownWithBusyWorker(t *testing.T) {
+	// a processor that blocks until the test lets it go
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	Svc.AddProcessor("TestShutdownBlocker", func() Decorator {
+		return func(p Processor) Processor {
+			return ProcessWith(func(e *mail.Envelope, task SelectTask) (Result, error) {
+				entered <- struct{}{}
+				<-release
+				return p.Process(e, task)
+			})
+		}
+	})
+	c := BackendConfig{
+		"save_process":      "TestShutdownBlocker",
+		"save_workers_size": 1,
+		"gw_save_timeout":   "300ms",
+		// shorter than the save timeout, the grace period is the longer of the two
+		"gw_val_rcpt_timeout": "100ms",
+	}
+	mainlog, _ := log.GetLogger(log.OutputOff.String(), "info")
+	Svc.SetMainlog(mainlog)
+
+	gateway := &BackendGateway{}
+	if err := gateway.Initialize(c); err != nil {
+		t.Fatal("gateway did not init because:", err)
+	}
+	gateway.config = c // what New() does, Reinitialize below needs it
+	if err := gateway.Start(); err != nil {
+		t.Fatal("gateway did not start because:", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(release) // never leave the worker stuck behind a failed test
+		}
+	}()
+
+	// the only worker picks this one up and stays inside the processor
+	e := testEnvelope()
+	if res := gateway.Process(e, TaskSaveMail); res.Code() < 400 {
+		t.Error("expected the message to time out, got:", res)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the worker never reached the processor")
+	}
+
+	shutdown := func() (error, bool) {
+		done := make(chan error, 1)
+		go func() { done <- gateway.Shutdown() }()
+		select {
+		case err := <-done:
+			return err, true
+		case <-time.After(5 * time.Second):
+			return nil, false
+		}
+	}
+
+	start := time.Now()
+	err, returned := shutdown()
+	if !returned {
+		close(release)
+		released = true
+		t.Fatal("Shutdown blocked on a worker that is inside a processor")
+	}
+	if err != ErrShutdownTimeout {
+		t.Error("expected ErrShutdownTimeout while the worker is busy, got:", err)
+	}
+	if waited := time.Since(start); waited < 250*time.Millisecond {
+		t.Error("Shutdown gave up after", waited, "- it has to give the worker the grace period")
+	}
+	if state := gateway.GetState(); state != BackendStateError {
+		t.Error("expected BackendStateError after a timed out shutdown, got:", state)
+	}
+	// it must have let go of the mutex, and it must not take new work
+	if res := gateway.Process(testEnvelope(), TaskSaveMail); res.Code() < 400 {
+		t.Error("expected the gateway to refuse work after a timed out shutdown, got:", res)
+	}
+	if err := gateway.Start(); err == nil {
+		t.Error("Start must not launch new workers while an old one is still busy")
+	}
+
+	// a second attempt while the worker is still busy times out again, it must
+	// not panic on the signals that were given already
+	if err, returned := shutdown(); !returned || err != ErrShutdownTimeout {
+		t.Error("expected the second Shutdown to time out as well, got:", err, returned)
+	}
+
+	// once the worker is back, Shutdown completes
+	close(release)
+	released = true
+	if err, returned := shutdown(); !returned || err != nil {
+		t.Fatal("expected Shutdown to complete after the worker returned, got:", err, returned)
+	}
+	if state := gateway.GetState(); state != BackendStateShuttered {
+		t.Error("expected BackendStateShuttered, got:", state)
+	}
+	// the envelope was locked for as long as the worker held on to it
+	unlocked := make(chan struct{})
+	go func() {
+		e.Lock()
+		e.Unlock()
+		close(unlocked)
+	}()
+	select {
+	case <-unlocked:
+	case <-time.After(3 * time.Second):
+		t.Error("the envelope is still locked after the worker returned")
+	}
+
+	// and the gateway can be brought back, with a fresh generation of workers
+	if err := gateway.Reinitialize(); err != nil {
+		t.Fatal("gateway did not reinitialize because:", err)
+	}
+	if err := gateway.Start(); err != nil {
+		t.Fatal("gateway did not restart because:", err)
+	}
+	if res := gateway.Process(testEnvelope(), TaskSaveMail); res.Code() != 250 {
+		t.Error("expected the restarted gateway to accept mail, got:", res)
+	}
+	if err := gateway.Shutdown(); err != nil {
+		t.Error("gateway did not shutdown because:", err)
+	}
+}

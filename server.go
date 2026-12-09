@@ -260,6 +260,32 @@ func (s *server) setTimeout(seconds int) {
 // goroutine safe config store
 func (s *server) setConfig(sc *ServerConfig) {
 	s.configStore.Store(*sc)
+	s.warnUnrestrictedProxy(sc)
+}
+
+// warnUnrestrictedProxy logs a deprecation warning when the server lets every
+// peer replace its own address: XCLIENT or the PROXY header is enabled, but the
+// list of peers that may use it is empty. That is only safe as long as nothing
+// but the proxy can reach the server, which is not something we can check from
+// in here.
+//
+// Deprecated behaviour: an empty list authorizing every peer is only kept so
+// that existing configs keep working. An upcoming version will turn it around
+// and treat an empty list as "no peer is authorized". When that happens, this
+// warning becomes the place to refuse the config instead.
+func (s *server) warnUnrestrictedProxy(sc *ServerConfig) {
+	warn := func(option, list, what string) {
+		s.log().Warnf("DEPRECATED: server [%s] has %s set without %s, so every peer that can connect may %s. "+
+			"An upcoming version will treat an empty %s as \"no peer is authorized\". "+
+			"List your proxies in %s now, or 0.0.0.0/0 and ::/0 to keep accepting every peer on purpose.",
+			sc.ListenInterface, option, list, what, list, list)
+	}
+	if sc.XClientOn && len(sc.XClientAuthorizedHosts) == 0 {
+		warn("xclient_on", "xclient_authorized_hosts", "replace its address and HELO with XCLIENT")
+	}
+	if sc.ProxyOn && len(sc.ProxyAuthorizedHosts) == 0 {
+		warn("proxyon", "proxy_authorized_hosts", "replace its address with a PROXY header")
+	}
 }
 
 // goroutine safe
@@ -415,6 +441,95 @@ func (s *server) allowsIp(ip net.IP) bool {
 	return s.allowsHost("[" + ipStr + "]")
 }
 
+// parseIPOrPrefix parses a single IP address or a CIDR network into a prefix.
+func parseIPOrPrefix(s string) (netip.Prefix, error) {
+	if strings.Contains(s, "/") {
+		return netip.ParsePrefix(s)
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+// peerAuthorized reports whether peer, an IP address, is covered by authorized,
+// the list of peers that may use XCLIENT or send a PROXY header. An empty list
+// allows every peer; otherwise the peer must be covered by one of the listed
+// addresses or networks. Entries that do not parse (Validate rejects them at
+// config load) never match.
+//
+// Deprecated behaviour: the empty list allowing every peer is kept for
+// compatibility and will be turned around in an upcoming version, see
+// warnUnrestrictedProxy. To allow every peer on purpose, list 0.0.0.0/0 and ::/0.
+func peerAuthorized(authorized []string, peer string) bool {
+	if len(authorized) == 0 {
+		return true
+	}
+	addr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	for _, h := range authorized {
+		if prefix, err := parseIPOrPrefix(h); err == nil && prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseXClient parses the attribute list of an XCLIENT command (everything after the
+// verb) and returns the client address and HELO name it carries, each empty when the
+// attribute is absent or [UNAVAILABLE]/[TEMPUNAVAIL]. Attributes we do not use (NAME,
+// PORT, PROTO, LOGIN, DESTADDR, DESTPORT) and tokens without a '=' are ignored. An
+// error means nothing from the command may be applied.
+func parseXClient(attrs []byte) (remoteIP string, helo string, err error) {
+	for _, tok := range bytes.Split(attrs, []byte{' '}) {
+		vals := bytes.SplitN(tok, []byte{'='}, 2)
+		if len(vals) != 2 {
+			continue
+		}
+		name, value := bytes.ToUpper(vals[0]), vals[1]
+		if bytes.Equal(value, []byte("[UNAVAILABLE]")) || bytes.Equal(value, []byte("[TEMPUNAVAIL]")) {
+			continue
+		}
+		switch string(name) {
+		case "ADDR":
+			if remoteIP, err = parseXClientAddr(value); err != nil {
+				return "", "", fmt.Errorf("XCLIENT ADDR: %w", err)
+			}
+		case "HELO":
+			// the same parser the EHLO command goes through: a domain or an address literal
+			var p rfc5321.Parser
+			if helo, _, err = p.Ehlo(append([]byte{' '}, value...)); err != nil {
+				return "", "", fmt.Errorf("XCLIENT HELO %q: %w", value, err)
+			}
+		}
+	}
+	return remoteIP, helo, nil
+}
+
+// parseXClientAddr validates the value of an XCLIENT ADDR attribute: an IPv4 address,
+// or an IPv6 address optionally carrying the "IPV6:" prefix the XCLIENT spec
+// prescribes. The address is returned in canonical form.
+func parseXClientAddr(value []byte) (string, error) {
+	const ipv6Prefix = "IPV6:"
+	wantV6 := len(value) >= len(ipv6Prefix) && strings.EqualFold(string(value[:len(ipv6Prefix)]), ipv6Prefix)
+	if wantV6 {
+		value = value[len(ipv6Prefix):]
+	}
+	addr, err := netip.ParseAddr(string(value))
+	if err != nil {
+		return "", err
+	}
+	addr = addr.Unmap().WithZone("")
+	if wantV6 && !addr.Is6() {
+		return "", fmt.Errorf("IPV6: prefix on an IPv4 address %s", addr)
+	}
+	return addr.String(), nil
+}
+
 const commandSuffix = "\r\n"
 
 // Reads from the client until a \n terminator is encountered,
@@ -475,6 +590,14 @@ func (s *server) handleClient(client *client) {
 	}
 	s.log().Infof("Handle client [%s], id: %d", client.RemoteIP, client.ID)
 
+	// peerIP is the address at the other end of the socket. client.RemoteIP starts
+	// out as the same address, but gets replaced by what a PROXY header or XCLIENT
+	// says, and what those say must not decide who is allowed to say it.
+	peerIP := client.RemoteIP
+	// xclientPeer is the address that XCLIENT is authorized against: the socket's
+	// peer, or the address from a PROXY header that came from an authorized proxy.
+	xclientPeer := peerIP
+
 	// Initial greeting
 	greeting := fmt.Sprintf("220 %s SMTP Guerrilla(%s) #%d (%d) %s",
 		sc.Hostname, Version, client.ID,
@@ -520,6 +643,13 @@ func (s *server) handleClient(client *client) {
 			}
 
 		case ClientProxy:
+			// The header replaces the client's address with whatever the peer claims,
+			// so only read it from the proxies we were told about.
+			if !peerAuthorized(sc.ProxyAuthorizedHosts, peerIP) {
+				s.log().Warnf("Connection from %s refused, the peer is not in proxy_authorized_hosts, client id %d", peerIP, client.ID)
+				client.kill()
+				return
+			}
 			// Worst case v1 header length is 107 bytes per https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt#:~:text=The%20maximum%20line%20lengths%20the%20receiver%20must%20support%20including%20the%20CRLF%20are
 			client.bufin.setLimit(107)
 			input, err := s.readSlice(client, '\n')
@@ -591,6 +721,14 @@ func (s *server) handleClient(client *client) {
 					s.log().Errorf("PROXY header specified unknown protocol %s", proto)
 					client.kill()
 					return
+				}
+				if len(sc.ProxyAuthorizedHosts) > 0 {
+					// The header came from a proxy we were told to trust, so the address in
+					// it is the one XCLIENT gets authorized against. Without that list the
+					// address is just a claim, and XCLIENT stays tied to the socket's peer:
+					// otherwise "PROXY TCP4 <an authorized host>" would be all it takes to
+					// get around xclient_authorized_hosts.
+					xclientPeer = client.RemoteIP
 				}
 				client.state = ClientGreeting
 			} else if cmdPROXY2.match(input) {
@@ -673,25 +811,39 @@ func (s *server) handleClient(client *client) {
 				client.sendResponse("214-OK\r\n", quote)
 
 			case sc.XClientOn && cmdXCLIENT.match(cmd):
-				// the client may send the bare verb, without the separator that
-				// precedes the attribute list, leaving nothing to parse
-				if len(input) > len(cmdXCLIENT) {
-					if toks := bytes.Split(input[len(cmdXCLIENT)+1:], []byte{' '}); len(toks) > 0 {
-						for i := range toks {
-							if vals := bytes.Split(toks[i], []byte{'='}); len(vals) == 2 {
-								if bytes.Equal(vals[1], []byte("[UNAVAILABLE]")) {
-									// skip
-									continue
-								}
-								if bytes.Equal(vals[0], []byte("ADDR")) {
-									client.RemoteIP = string(vals[1])
-								}
-								if bytes.Equal(vals[0], []byte("HELO")) {
-									client.Helo = string(vals[1])
-								}
-							}
-						}
-					}
+				// XCLIENT (https://www.postfix.org/XCLIENT_README.html) lets a proxy such as
+				// nginx hand us the address and HELO of the client it is fronting. Whatever
+				// it sends becomes the Received header, the log entry and the SPF input, so
+				// like the PROXY header it is only honoured from an authorized peer, once per
+				// session, outside a mail transaction, and only when every attribute parses.
+				if !peerAuthorized(sc.XClientAuthorizedHosts, xclientPeer) {
+					s.log().Warnf("XCLIENT from unauthorized peer %s, client id %d", xclientPeer, client.ID)
+					client.sendResponse(r.FailXClientNotAuthorized)
+					break
+				}
+				if client.xclientReceived {
+					s.log().Warnf("Repeated XCLIENT from %s, client id %d", client.RemoteIP, client.ID)
+					client.sendResponse(r.FailXClientAlreadyReceived)
+					break
+				}
+				client.xclientReceived = true
+				if client.isInTransaction() {
+					s.log().Warnf("XCLIENT inside a mail transaction from %s, client id %d", client.RemoteIP, client.ID)
+					client.sendResponse(r.FailXClientInTransaction)
+					break
+				}
+				remoteIP, helo, err := parseXClient(input[len(cmdXCLIENT):])
+				if err != nil {
+					s.log().WithError(err).Warnf("Invalid XCLIENT from %s, client id %d", client.RemoteIP, client.ID)
+					client.sendResponse(r.FailSyntaxError)
+					break
+				}
+				if remoteIP != "" {
+					s.log().Infof("XCLIENT from %s: client address is %s", client.RemoteIP, remoteIP)
+					client.RemoteIP = remoteIP
+				}
+				if helo != "" {
+					client.Helo = helo
 				}
 				client.sendResponse(r.SuccessMailCmd)
 

@@ -18,6 +18,12 @@ import (
 
 var ErrProcessorNotFound error
 
+// ErrShutdownTimeout is returned by Shutdown when a worker is still inside a
+// processor after the grace period. The gateway is left in BackendStateError: it
+// refuses new work, and Shutdown can be called again to finish the job once the
+// worker has returned.
+var ErrShutdownTimeout = errors.New("backend shutdown timed out: a worker is still processing")
+
 // A backend gateway is a proxy that implements the Backend interface.
 // It is used to start multiple goroutine workers for saving mail, and then distribute email saving to the workers
 // via a channel. Shutting down via Shutdown() will stop all workers.
@@ -26,11 +32,15 @@ type BackendGateway struct {
 	// channel for distributing envelopes to workers
 	conveyor chan *workerMsg
 
-	// waits for backend workers to start/stop
-	wg           sync.WaitGroup
+	// workStoppers holds one channel per running worker, closing it tells the
+	// worker to stop. Set by Start, cleared by stopWorkers.
 	workStoppers []chan bool
-	processors   []Processor
-	validators   []Processor
+	// workersStopped is closed once every worker that the last Start launched has
+	// returned. Each Start makes a new one, so a worker that outlives a timed-out
+	// Shutdown can never be counted towards the next generation of workers.
+	workersStopped chan struct{}
+	processors     []Processor
+	validators     []Processor
 
 	// controls access to the gateway's configuration and worker set
 	sync.Mutex
@@ -69,11 +79,16 @@ func (gw *BackendGateway) shutdownChan() <-chan struct{} {
 }
 
 // signalShutdown releases everything that waits on the conveyor. The caller must
-// hold the mutex, and must not call it twice for the same shutdown - the
-// BackendStateShuttered check in Shutdown takes care of that.
+// hold the mutex. Safe to call again for the same shutdown: Shutdown gets retried
+// after it timed out or after a processor failed to shut down.
 func (gw *BackendGateway) signalShutdown() {
 	if sig, ok := gw.shutdownSignal.Load().(chan struct{}); ok && sig != nil {
-		close(sig)
+		select {
+		case <-sig:
+			// already signalled
+		default:
+			close(sig)
+		}
 	}
 }
 
@@ -334,7 +349,14 @@ func (gw *BackendGateway) ValidateRcpt(e *mail.Envelope) RcptError {
 	}
 }
 
-// Shutdown shuts down the backend and leaves it in BackendStateShuttered state
+// Shutdown shuts down the backend and leaves it in BackendStateShuttered state.
+//
+// A worker that is inside a processor cannot be interrupted, so Shutdown gives
+// the workers a grace period to finish and returns ErrShutdownTimeout if one of
+// them is still busy after it. It used to wait without a limit while holding the
+// gateway's mutex: a single stuck processor wedged the shutdown, every config
+// reload and with it the signal handler. After a timeout the gateway is in
+// BackendStateError and keeps refusing work; call Shutdown again to complete it.
 func (gw *BackendGateway) Shutdown() error {
 	gw.Lock()
 	defer gw.Unlock()
@@ -344,8 +366,11 @@ func (gw *BackendGateway) Shutdown() error {
 		gw.signalShutdown()
 		// send a signal to all workers
 		gw.stopWorkers()
-		// wait for workers to stop
-		gw.wg.Wait()
+		// wait for workers to stop, but not forever
+		if !gw.waitForWorkers() {
+			gw.setState(BackendStateError)
+			return ErrShutdownTimeout
+		}
 		// nothing reads the conveyor from here on, so answer whatever is still
 		// queued rather than leaving those callers to wait out their timeout
 		gw.drainConveyor()
@@ -473,8 +498,17 @@ func (gw *BackendGateway) Start() error {
 		workersSize := gw.workersSize()
 		// make our slice of channels for stopping
 		gw.workStoppers = make([]chan bool, 0)
-		// set the wait group
-		gw.wg.Add(workersSize)
+		// The wait group belongs to this generation of workers only, and
+		// workersStopped reports when all of them are gone. Shutdown waits on that
+		// channel, so that it can give up after a grace period.
+		var wg sync.WaitGroup
+		wg.Add(workersSize)
+		stopped := make(chan struct{})
+		gw.workersStopped = stopped
+		go func() {
+			wg.Wait()
+			close(stopped)
+		}()
 
 		for i := 0; i < workersSize; i++ {
 			stop := make(chan bool)
@@ -492,7 +526,7 @@ func (gw *BackendGateway) Start() error {
 						break
 					}
 				}
-				gw.wg.Done()
+				wg.Done()
 			}(i, stop)
 			gw.workStoppers = append(gw.workStoppers, stop)
 		}
@@ -596,9 +630,46 @@ func (gw *BackendGateway) workDispatcher(
 	}
 }
 
-// stopWorkers sends a signal to all workers to stop
+// stopWorkers signals all workers to stop. The caller must hold the mutex.
+//
+// It closes the stop channels rather than sending on them: a send only completes
+// once the worker is back in its select, so it blocks for as long as the worker
+// is inside a processor. Closing never blocks, the worker notices when it gets
+// there. The channels are forgotten afterwards, which makes a repeated call a
+// no-op.
 func (gw *BackendGateway) stopWorkers() {
 	for i := range gw.workStoppers {
-		gw.workStoppers[i] <- true
+		close(gw.workStoppers[i])
+	}
+	gw.workStoppers = nil
+}
+
+// shutdownGrace is how long Shutdown waits for the workers to finish what they
+// are doing. Once the longer of the two gateway timeouts has passed, every
+// caller of Process and ValidateRcpt has been answered with a timeout already,
+// so nobody is waiting for a result that a longer wait could still deliver.
+func (gw *BackendGateway) shutdownGrace() time.Duration {
+	grace := gw.saveTimeout()
+	if t := gw.validateRcptTimeout(); t > grace {
+		grace = t
+	}
+	return grace
+}
+
+// waitForWorkers waits until all workers of the last Start have returned, for at
+// most shutdownGrace. Returns false if a worker is still busy by then. The
+// caller must hold the mutex, and must have called stopWorkers first.
+func (gw *BackendGateway) waitForWorkers() bool {
+	if gw.workersStopped == nil {
+		// never started, there is nothing to wait for
+		return true
+	}
+	timer := time.NewTimer(gw.shutdownGrace())
+	defer timer.Stop()
+	select {
+	case <-gw.workersStopped:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
