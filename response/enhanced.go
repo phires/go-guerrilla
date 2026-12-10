@@ -2,6 +2,7 @@ package response
 
 import (
 	"fmt"
+	"reflect"
 )
 
 const (
@@ -383,6 +384,9 @@ func init() {
 		Comment:      "User unknown in local recipient table",
 	}
 
+	// Every session shares these responses, so build their strings here while
+	// the package is still loading and no other goroutine can call String().
+	Canned.precompute()
 }
 
 // DefaultMap contains defined default codes (RfC 3463)
@@ -468,12 +472,18 @@ func (e EnhancedStatusCode) String() string {
 
 // String returns a custom Response as a string
 func (r *Response) String() string {
-
 	if r.cached != "" {
 		return r.cached
 	}
+	r.cached = r.render()
+	return r.cached
+}
+
+// render builds the string without touching the cache. String() writes the
+// cache, so a response shared between goroutines must be rendered before it is
+// shared; (*Responses).precompute does that for the canned responses.
+func (r *Response) render() string {
 	if r.EnhancedCode == "" {
-		r.cached = r.Comment
 		return r.Comment
 	}
 
@@ -496,8 +506,18 @@ func (r *Response) String() string {
 	if r.BasicCode == 0 {
 		basicCode = getBasicStatusCode(e)
 	}
-	r.cached = fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
-	return r.cached
+	return fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
+}
+
+// precompute fills the cache of every response in the set. It must run before
+// the values are shared, because String() writes the cache without a lock.
+func (rs *Responses) precompute() {
+	value := reflect.ValueOf(rs).Elem()
+	for i := 0; i < value.NumField(); i++ {
+		if response, ok := value.Field(i).Interface().(*Response); ok && response != nil {
+			response.cached = response.render()
+		}
+	}
 }
 
 // getBasicStatusCode gets the basic status code from codeMap, or fallback code if not mapped
