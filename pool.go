@@ -13,6 +13,8 @@ import (
 
 var (
 	ErrPoolShuttingDown = errors.New("server pool: shutting down")
+	// ErrPoolFull is returned by TryBorrow when every client of the pool is lent out
+	ErrPoolFull = errors.New("server pool: all clients are in use")
 )
 
 // a struct can be pooled if it has the following interface
@@ -195,6 +197,35 @@ func (p *Pool) Borrow(conn net.Conn, clientID uint64, logger log.Logger, ep *mai
 		<-p.sem
 		return c, ErrPoolShuttingDown
 	}
+	select {
+	case c = <-p.pool:
+		c.init(conn, clientID, ep)
+	default:
+		c = NewClient(conn, clientID, logger, ep)
+	}
+	p.activeClientsAdd(c)
+	return c, nil
+}
+
+// TryBorrow is Borrow for a caller that must not wait. When every client is lent
+// out it returns a nil Poolable together with ErrPoolFull right away, instead of
+// blocking until one comes back.
+//
+// The accept loop uses it. While that loop waits for a client it accepts nobody:
+// connections pile up in the listen backlog with no greeting and no refusal, and
+// whoever holds on to the clients decides for how long.
+func (p *Pool) TryBorrow(conn net.Conn, clientID uint64, logger log.Logger, ep *mail.Pool) (Poolable, error) {
+	p.poolGuard.Lock()
+	defer p.poolGuard.Unlock()
+	if p.IsShuttingDown() {
+		return nil, ErrPoolShuttingDown
+	}
+	select {
+	case p.sem <- true:
+	default:
+		return nil, ErrPoolFull
+	}
+	var c Poolable
 	select {
 	case c = <-p.pool:
 		c.init(conn, clientID, ep)

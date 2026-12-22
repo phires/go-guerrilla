@@ -29,7 +29,24 @@ const (
 	CommandLineMaxLength = 1024
 	// Number of allowed unrecognized commands before we terminate the connection
 	MaxUnrecognizedCommands = 5
+	// MaxErrors is the number of commands that a client may have refused - answered
+	// with a 4xx or 5xx reply - without delivering a message in between. The
+	// session is ended with a 421 when it gets there. A client that only produces
+	// errors is not here to deliver mail, but it holds one of the MaxClients
+	// connections for as long as we let it, and each of its errors goes to the log.
+	// The number is the default of Postfix's smtpd_hard_error_limit.
+	MaxErrors = 20
+	// MaxJunkCommands is the number of commands that do nothing for a mail
+	// transaction - HELO, EHLO, HELP, NOOP, RSET, VRFY - that a client may send
+	// without delivering a message in between. Each one after that counts as an
+	// error, see MaxErrors: a NOOP ahead of every timeout would otherwise keep a
+	// connection for good. The number is the default of Postfix's
+	// smtpd_junk_command_limit.
+	MaxJunkCommands = 100
 )
+
+// refuseWriteTimeout is how long telling a client that it was refused may take
+const refuseWriteTimeout = time.Second
 
 const (
 	// server has just been created
@@ -394,6 +411,9 @@ func (s *server) Start(startWG *sync.WaitGroup) error {
 	startWG.Done() // start successful, don't wait for me
 
 	var backoff acceptBackoff
+	// the connections that were refused since the last log line about them
+	var refused int
+	var refusedLogged time.Time
 	for {
 		s.log().Debugf("[%s] Waiting for a new client. Next Client ID: %d", s.listenInterface, clientID+1)
 		conn, err := listener.Accept()
@@ -420,28 +440,49 @@ func (s *server) Start(startWG *sync.WaitGroup) error {
 			continue
 		}
 		backoff.reset()
-		go func(p Poolable, borrowErr error) {
-			// the type assertion has to stay behind the error check: Borrow returns
-			// a nil Poolable when it gives up, and asserting on that panics
-			c, ok := p.(*client)
-			if borrowErr == nil && ok {
-				s.handleClient(c)
-				s.envelopePool.Return(c.Envelope)
-				s.clientPool.Return(c)
-			} else {
-				if borrowErr == nil {
-					borrowErr = fmt.Errorf("pool returned a %T, not a *client", p)
-				}
-				s.log().WithError(borrowErr).Info("couldn't borrow a new client")
-				// we could not get a client, so close the connection.
-				_ = conn.Close()
-
+		// Never wait for a client here. This loop is the only thing that takes
+		// connections off the listener: while it waits, nobody gets a greeting or a
+		// refusal, and the clients that hold on to the pool decide for how long. A
+		// connection that there is no room for is told so and closed.
+		p, borrowErr := s.clientPool.TryBorrow(conn, clientID, s.log(), s.envelopePool)
+		c, ok := p.(*client)
+		if borrowErr == nil && !ok {
+			borrowErr = fmt.Errorf("pool returned a %T, not a *client", p)
+			s.clientPool.Return(p)
+		}
+		if borrowErr != nil {
+			s.refuseClient(conn, borrowErr)
+			// a log line a second at most, however many are turned away
+			refused++
+			if now := time.Now(); now.Sub(refusedLogged) >= time.Second {
+				s.log().WithError(borrowErr).Infof("[%s] couldn't borrow a new client, refused %d connection(s)", s.listenInterface, refused)
+				refused, refusedLogged = 0, now
 			}
-			// intentionally placed Borrow in args so that it's called in the
-			// same main goroutine.
-		}(s.clientPool.Borrow(conn, clientID, s.log(), s.envelopePool))
-
+			continue
+		}
+		go func() {
+			s.handleClient(c)
+			s.envelopePool.Return(c.Envelope)
+			s.clientPool.Return(c)
+		}()
 	}
+}
+
+// refuseClient closes a connection that no client could be borrowed for. If
+// that is because all of them are busy, the connection is told so first: a 421
+// in place of the greeting has the sender try again later.
+func (s *server) refuseClient(conn net.Conn, reason error) {
+	if errors.Is(reason, ErrPoolFull) {
+		// On a server that does TLS from the first byte there is nothing that we
+		// could say in plain text, the connection is just closed.
+		if sc, ok := s.configStore.Load().(ServerConfig); ok && !sc.TLS.AlwaysOn {
+			// A handful of bytes into the send buffer of a new connection: this does
+			// not wait for the client. The deadline is for the case that it does.
+			_ = conn.SetWriteDeadline(time.Now().Add(refuseWriteTimeout))
+			_, _ = conn.Write([]byte(response.Canned.ErrorTooManyConnections.String() + "\r\n"))
+		}
+	}
+	_ = conn.Close()
 }
 
 // Shutdown stops the server from accepting new clients and waits for the active
@@ -863,6 +904,7 @@ func (s *server) handleClient(client *client) {
 			cmd := bytes.ToUpper(input[:cmdLen])
 			switch {
 			case cmdHELO.match(cmd):
+				client.countJunk()
 				if h, err := client.parser.Helo(input[4:]); err == nil {
 					client.Helo = h
 				} else {
@@ -874,6 +916,7 @@ func (s *server) handleClient(client *client) {
 				client.sendResponse(helo)
 
 			case cmdEHLO.match(cmd):
+				client.countJunk()
 				if h, _, err := client.parser.Ehlo(input[4:]); err == nil {
 					client.Helo = h
 				} else {
@@ -892,6 +935,7 @@ func (s *server) handleClient(client *client) {
 					help)
 
 			case cmdHELP.match(cmd):
+				client.countJunk()
 				quote := response.GetQuote()
 				client.sendResponse("214-OK\r\n", quote)
 
@@ -986,13 +1030,16 @@ func (s *server) handleClient(client *client) {
 				}
 
 			case cmdRSET.match(cmd):
+				client.countJunk()
 				client.resetTransaction()
 				client.sendResponse(r.SuccessResetCmd)
 
 			case cmdVRFY.match(cmd):
+				client.countJunk()
 				client.sendResponse(r.SuccessVerifyCmd)
 
 			case cmdNOOP.match(cmd):
+				client.countJunk()
 				client.sendResponse(r.SuccessNoopCmd)
 
 			case cmdQUIT.match(cmd):
@@ -1074,6 +1121,9 @@ func (s *server) handleClient(client *client) {
 			res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
 			if res.Code() < 300 {
 				client.messagesSent++
+				// a client that delivers mail starts over with a clean record
+				client.failures = 0
+				client.junk = 0
 			}
 			client.sendResponse(res)
 			client.state = ClientCmd
@@ -1113,6 +1163,14 @@ func (s *server) handleClient(client *client) {
 		if client.bufErr != nil {
 			s.log().WithError(client.bufErr).Debug("client could not buffer a response")
 			return
+		}
+		// A reply that is waiting to be written is the reply to what the client
+		// just did. If it adds up to more failures than a session gets, the reply
+		// is followed by a 421 and the session ends, see MaxErrors.
+		if client.bufout.Buffered() > 0 && client.isAlive() && client.countReply() {
+			s.log().Warnf("[%s] too many errors, closing the connection, client id %d", client.RemoteIP, client.ID)
+			client.appendResponse(r.ErrorTooManyErrors)
+			client.kill()
 		}
 		// flush the response buffer
 		if client.bufout.Buffered() > 0 {

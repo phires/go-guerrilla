@@ -63,7 +63,15 @@ type client struct {
 	killedAt atomic.Int64
 
 	// Number of errors encountered during session with this client
-	errors       int
+	errors int
+	// failures counts the commands that were refused, with a 4xx or 5xx reply,
+	// since the session began or last delivered a message. See MaxErrors.
+	failures int
+	// junk counts the commands that do nothing for a mail transaction, since the
+	// session began or last delivered a message. See MaxJunkCommands.
+	junk int
+	// replyClass is the first digit of the reply that sendResponse buffered last
+	replyClass   byte
 	state        ClientState
 	messagesSent int
 	// xclientReceived is set once the session has seen an XCLIENT command; only one is honoured
@@ -114,6 +122,7 @@ func (c *client) sendResponse(r ...interface{}) {
 	if c.bufErr != nil {
 		c.bufErr = nil
 	}
+	c.replyClass = 0
 	for _, item := range r {
 		switch v := item.(type) {
 		case error:
@@ -122,6 +131,9 @@ func (c *client) sendResponse(r ...interface{}) {
 			out = v.String()
 		case string:
 			out = v
+		}
+		if c.replyClass == 0 && len(out) > 0 {
+			c.replyClass = out[0]
 		}
 		if _, c.bufErr = c.bufout.WriteString(out); c.bufErr != nil {
 			c.log.WithError(c.bufErr).Error("could not write to c.bufout")
@@ -137,6 +149,37 @@ func (c *client) sendResponse(r ...interface{}) {
 	if c.log.IsDebug() {
 		c.response.WriteString("\r\n")
 	}
+}
+
+// appendResponse adds another reply behind the one that sendResponse has
+// buffered, to be written with it
+func (c *client) appendResponse(r fmt.Stringer) {
+	out := r.String() + "\r\n"
+	if _, err := c.bufout.WriteString(out); err != nil && c.bufErr == nil {
+		c.bufErr = err
+	}
+	if c.log.IsDebug() {
+		c.response.WriteString(out)
+	}
+}
+
+// countJunk counts a command that does nothing for a mail transaction. Past
+// MaxJunkCommands of them each one counts as a failure, which puts an end to the
+// session when there are MaxErrors of those.
+func (c *client) countJunk() {
+	c.junk++
+	if c.junk > MaxJunkCommands {
+		c.failures++
+	}
+}
+
+// countReply counts the reply that sendResponse buffered last if it refused the
+// command, and reports whether the session has had as many failures as it gets
+func (c *client) countReply() (tooMany bool) {
+	if c.replyClass == '4' || c.replyClass == '5' {
+		c.failures++
+	}
+	return c.failures >= MaxErrors
 }
 
 // resetTransaction resets the SMTP transaction, ready for the next email (doesn't disconnect)
@@ -269,6 +312,9 @@ func (c *client) init(conn net.Conn, clientID uint64, ep *mail.Pool) {
 	c.ConnectedAt = time.Now()
 	c.ID = clientID
 	c.errors = 0
+	c.failures = 0
+	c.junk = 0
+	c.replyClass = 0
 	c.xclientReceived = false
 	// borrow an envelope from the envelope pool
 	c.Envelope = ep.Borrow(getRemoteAddr(conn), clientID)

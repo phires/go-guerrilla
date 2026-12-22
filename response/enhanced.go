@@ -147,11 +147,13 @@ type Responses struct {
 	FailXClientInTransaction     *Response
 
 	// The 400's
-	ErrorTooManyRecipients *Response
-	ErrorRelayDenied       *Response
-	ErrorShutdown          *Response
-	ErrorRcptCmd           *Response
-	ErrorMailboxFull       *Response
+	ErrorTooManyRecipients  *Response
+	ErrorRelayDenied        *Response
+	ErrorShutdown           *Response
+	ErrorRcptCmd            *Response
+	ErrorMailboxFull        *Response
+	ErrorTooManyConnections *Response
+	ErrorTooManyErrors      *Response
 
 	// The 200's
 	SuccessMailCmd       *Response
@@ -309,6 +311,21 @@ func init() {
 		BasicCode:    421,
 		Class:        ClassTransientFailure,
 		Comment:      "Server is shutting down. Please try again later. Sayonara!",
+	}
+
+	// the greeting of a connection that there is no room for
+	Canned.ErrorTooManyConnections = &Response{
+		EnhancedCode: SystemNotAcceptingNetworkMessages,
+		BasicCode:    421,
+		Class:        ClassTransientFailure,
+		Comment:      "Too many connections, please try again later",
+	}
+
+	Canned.ErrorTooManyErrors = &Response{
+		EnhancedCode: OtherOrUndefinedSecurityStatus,
+		BasicCode:    421,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: too many errors",
 	}
 
 	Canned.FailSyntaxError = &Response{

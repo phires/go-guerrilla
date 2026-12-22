@@ -2001,7 +2001,13 @@ func TestSilentClientsDoNotExhaustThePool(t *testing.T) {
 		t.Fatal("expected", maxClients, "active clients, got", got)
 	}
 
-	// a legitimate client has to get served once the deadlines free the slots
+	// A legitimate client has to get served once the deadlines free the slots.
+	// It used to wait in the listen backlog until then; a client that connects
+	// while the pool is full is turned away with a 421 now, so wait for the
+	// slots first.
+	if got := waitForActiveClients(s, 0, 5*time.Second); got != 0 {
+		t.Fatal("the silent clients are still holding", got, "pool slots after their deadline")
+	}
 	conn, err := net.Dial("tcp", "127.0.0.1:2543")
 	if err != nil {
 		t.Fatal("could not connect:", err)
@@ -2138,13 +2144,15 @@ func TestShutdownWithSaturatedPool(t *testing.T) {
 		t.Fatal("no greeting for the first client:", err)
 	}
 
-	// second client gets accepted, then the accept loop blocks in Borrow
+	// The second client finds the pool saturated. The accept loop used to wait in
+	// Borrow for a slot at this point, which is what the shutdown then hung on.
+	// It refuses the client now, the shutdown has to work all the same.
 	second, err := net.Dial("tcp", "127.0.0.1:2540")
 	if err != nil {
 		t.Fatal("could not connect the second client:", err)
 	}
 	defer func() { _ = second.Close() }()
-	// give the accept loop the time to get into Borrow
+	// give the accept loop the time to get to the second client
 	time.Sleep(200 * time.Millisecond)
 
 	done := make(chan struct{})
