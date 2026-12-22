@@ -124,8 +124,9 @@ func TestRedisReconnectsAfterError(t *testing.T) {
 	}
 
 	// the connection breaks under this message, it cannot be saved
-	if res := g.Process(newEnvelope(), TaskSaveMail); res.Code() < 400 {
-		t.Error("expected the first message to fail on the broken connection, got:", res)
+	// and the sender has to be told to try again, not to give up
+	if res := g.Process(newEnvelope(), TaskSaveMail); res.Code() != 451 {
+		t.Error("expected the first message to fail on the broken connection with a 451, got:", res)
 	}
 	if n := closed.Load(); n != 1 {
 		t.Errorf("expected the broken connection to be closed, it was closed %d times", n)

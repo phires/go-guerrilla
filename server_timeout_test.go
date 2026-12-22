@@ -120,7 +120,7 @@ func TestSlowRcptValidationDoesNotHoldTheSession(t *testing.T) {
 	expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
 	expectReply(t, w, r, "RCPT TO:<ok@test.com>", "250")
 	// the validator never returns while the test holds it
-	expectReply(t, w, r, "RCPT TO:<slow@test.com>", "550 5.1.1 User unknown in local recipient table storage timeout")
+	expectReply(t, w, r, "RCPT TO:<slow@test.com>", "451 4.3.0 Error: could not validate the recipient: storage timeout")
 	waitFor(t, entered, "the worker to reach the validator")
 
 	// The transaction is still there, without the recipient that timed out. The

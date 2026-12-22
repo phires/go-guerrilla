@@ -305,7 +305,8 @@ func SQL() Decorator {
 					stmt := s.prepareInsertQuery(1, db)
 					err := s.doQuery(1, db, stmt, &vals)
 					if err != nil {
-						return NewResult("554 Error: could not save email"), StorageError
+						// the sender is to try again, the query may well work the next time
+						return NewResult(response.Canned.FailBackendTransaction, response.SP, "could not save email"), StorageError
 					}
 				}
 			case TaskValidateRcpt:

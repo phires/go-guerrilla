@@ -93,3 +93,49 @@ func findRows(hash string) ([]string, error) {
 	}
 	return results, nil
 }
+
+// A query that fails is our trouble, not the message's: the sender has to be
+// told to try again. It used to get "554 Error: could not save email", a
+// permanent failure, so every hiccup of the database bounced mail.
+func TestSQLErrorIsTransient(t *testing.T) {
+	fakeSQLReset()
+	defer fakeSQLReset()
+	logger, _ := log.GetLogger(log.OutputOff.String(), log.InfoLevel.String())
+	g, err := New(BackendConfig{
+		"save_process":      "Hasher|Sql",
+		"mail_table":        "new_mail",
+		"primary_mail_host": "example.com",
+		"sql_driver":        fakeSQLDriverName,
+		"sql_dsn":           "fake",
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := g.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	}()
+	newEnvelope := func() *mail.Envelope {
+		e := mail.NewEnvelope("127.0.0.1", 1)
+		e.MailFrom = mail.Address{User: "sender", Host: "example.org"}
+		e.PushRcpt(mail.Address{User: "test", Host: "example.com"})
+		e.Data.WriteString("Subject: test\n\nbody\n")
+		return e
+	}
+
+	fakeSQLFail(true)
+	if res := g.Process(newEnvelope(), TaskSaveMail).String(); res != "451 4.3.0 Error: could not save email" {
+		t.Errorf("expected a transient failure while the database is away, got %q", res)
+	}
+	fakeSQLFail(false)
+	if res := g.Process(newEnvelope(), TaskSaveMail); res.Code() != 250 {
+		t.Errorf("expected the next email to be saved, got %q", res)
+	}
+	if n := len(fakeSQLExecs()); n != 1 {
+		t.Errorf("expected 1 insert, got %d", n)
+	}
+}

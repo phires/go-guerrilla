@@ -150,6 +150,8 @@ type Responses struct {
 	ErrorTooManyRecipients *Response
 	ErrorRelayDenied       *Response
 	ErrorShutdown          *Response
+	ErrorRcptCmd           *Response
+	ErrorMailboxFull       *Response
 
 	// The 200's
 	SuccessMailCmd       *Response
@@ -324,7 +326,7 @@ func init() {
 	}
 
 	Canned.FailMessageSizeExceeded = &Response{
-		EnhancedCode: OtherOrUndefinedNetworkOrRoutingStatus,
+		EnhancedCode: MessageTooBigForSystem,
 		BasicCode:    552,
 		Class:        ClassPermanentFailure,
 		Comment:      "Error:",
@@ -365,17 +367,26 @@ func init() {
 		Comment:      "Domain cannot exceed 255 characters",
 	}
 
+	// The backend is not running while it gets reconfigured or shut down. That is
+	// our trouble, not the message's: a transient code, the sender is to try again.
+	// A permanent one makes it bounce the mail that happens to arrive during a
+	// config reload.
 	Canned.FailBackendNotRunning = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Transaction failed - backend not running",
 	}
 
+	// What a processor's error becomes when the processor didn't choose a reply of
+	// its own: the storage is down, a query failed, a processor panicked. Transient,
+	// for the same reason as above - the sender's queue is the one place where the
+	// mail is safe until we can take it. A processor that wants to refuse a message
+	// for good says so with a result of its own.
 	Canned.FailBackendTransaction = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Error:",
 	}
 
@@ -394,6 +405,24 @@ func init() {
 		BasicCode:    451,
 		Class:        ClassTransientFailure,
 		Comment:      "Error: transaction timeout",
+	}
+
+	// A recipient that could not be validated because the backend had trouble
+	// doing so. Not to be mixed up with FailRcptCmd: nothing is known about the
+	// recipient, in particular not that it doesn't exist.
+	Canned.ErrorRcptCmd = &Response{
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: could not validate the recipient:",
+	}
+
+	// RFC 3463 has a full mailbox as a "persistent transient" error
+	Canned.ErrorMailboxFull = &Response{
+		EnhancedCode: MailboxFull,
+		BasicCode:    452,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: mailbox full:",
 	}
 
 	Canned.FailRcptCmd = &Response{

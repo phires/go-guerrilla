@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -451,6 +452,27 @@ func (s *server) allowsHost(host string) bool {
 func (s *server) allowsIp(ip net.IP) bool {
 	ipStr := ip.String()
 	return s.allowsHost("[" + ipStr + "]")
+}
+
+// rcptErrorResponse picks the reply for a recipient that the backend did not
+// accept.
+//
+// Not every error says something about the recipient. When the backend is not
+// available, too busy, timed out or failed, we simply don't know - and must not
+// answer "550 User unknown", which makes the sender bounce the mail and possibly
+// strike a perfectly good address off its list. Those get a transient reply, the
+// sender tries again. Everything else refuses the recipient for good, as before.
+func rcptErrorResponse(err backends.RcptError) *response.Response {
+	switch {
+	case errors.Is(err, backends.StorageNotAvailable),
+		errors.Is(err, backends.StorageTooBusy),
+		errors.Is(err, backends.StorageTimeout),
+		errors.Is(err, backends.StorageError):
+		return response.Canned.ErrorRcptCmd
+	case errors.Is(err, backends.QuotaExceeded):
+		return response.Canned.ErrorMailboxFull
+	}
+	return response.Canned.FailRcptCmd
 }
 
 // parseIPOrPrefix parses a single IP address or a CIDR network into a prefix.
@@ -906,7 +928,7 @@ func (s *server) handleClient(client *client) {
 						client.PopRcpt()
 					}
 					if rcptError != nil {
-						client.sendResponse(r.FailRcptCmd, " ", rcptError.Error())
+						client.sendResponse(rcptErrorResponse(rcptError), " ", rcptError.Error())
 					} else {
 						client.sendResponse(r.SuccessRcptCmd)
 					}
@@ -973,14 +995,18 @@ func (s *server) handleClient(client *client) {
 
 			n, err := client.Data.ReadFrom(newDataReader(client.bufin.Reader))
 			if n > sc.MaxSize {
-				err = fmt.Errorf("maximum DATA size exceeded (%d)", sc.MaxSize)
+				err = ErrMessageSizeExceeded
 			}
 			if err != nil {
 				if err == ErrLineLimitExceeded {
 					client.sendResponse(r.FailReadLimitExceededDataCmd, " ", ErrLineLimitExceeded.Error())
 					client.kill()
 				} else if err == ErrMessageSizeExceeded {
-					client.sendResponse(r.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error())
+					// A permanent failure: the message will be just as big the next time.
+					// This used to fall through to the 451 below, which made the sender
+					// upload the whole message again on every retry.
+					client.sendResponse(r.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error(),
+						fmt.Sprintf(" (%d)", sc.MaxSize))
 					client.kill()
 				} else {
 					client.sendResponse(r.FailReadErrorDataCmd, " ", err.Error())

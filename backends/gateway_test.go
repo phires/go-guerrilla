@@ -1,6 +1,7 @@
 package backends
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -462,5 +463,69 @@ func TestGatewayShutdownWithBusyWorker(t *testing.T) {
 	}
 	if err := gateway.Shutdown(); err != nil {
 		t.Error("gateway did not shutdown because:", err)
+	}
+}
+
+// What the gateway answers when the backend could not do its job. Unless a
+// processor chose a reply of its own, that is a transient failure: the cause is
+// on our side, and the sender's queue is the one place where the mail is safe
+// until we can take it. These used to be 554s, which told the sender to bounce.
+func TestGatewayFailuresAreTransient(t *testing.T) {
+	Svc.AddProcessor("TestFailsWithoutResult", func() Decorator {
+		return func(p Processor) Processor {
+			return ProcessWith(func(e *mail.Envelope, task SelectTask) (Result, error) {
+				return nil, errors.New("the disk is on fire")
+			})
+		}
+	})
+	Svc.AddProcessor("TestPanics", func() Decorator {
+		return func(p Processor) Processor {
+			return ProcessWith(func(e *mail.Envelope, task SelectTask) (Result, error) {
+				panic("a processor went wrong")
+			})
+		}
+	})
+	// a processor that refuses the message as a matter of policy says so itself
+	Svc.AddProcessor("TestRefuses", func() Decorator {
+		return func(p Processor) Processor {
+			return ProcessWith(func(e *mail.Envelope, task SelectTask) (Result, error) {
+				return NewResult("550 5.7.1 not accepted here"), errors.New("policy")
+			})
+		}
+	})
+	mainlog, _ := log.GetLogger(log.OutputOff.String(), "info")
+	cases := []struct {
+		name      string
+		processor string
+		expect    string
+	}{
+		{"a processor fails without a result", "TestFailsWithoutResult", "451 4.3.0 Error: the disk is on fire"},
+		{"a processor panics", "TestPanics", "451 4.3.0 Error: storage failed"},
+		{"a processor refuses the message itself", "TestRefuses", "550 5.7.1 not accepted here"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			g, err := New(BackendConfig{"save_process": c.processor, "save_workers_size": 1}, mainlog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if res := g.Process(testEnvelope(), TaskSaveMail).String(); res != c.expect {
+				t.Errorf("expected %q, got %q", c.expect, res)
+			}
+			if err := g.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			// the backend is down, as it is for a moment during a config reload
+			res := g.Process(testEnvelope(), TaskSaveMail).String()
+			if !strings.HasPrefix(res, "451 4.3.0 Transaction failed - backend not running") {
+				t.Errorf("expected a transient failure while the backend is not running, got %q", res)
+			}
+			if err := g.ValidateRcpt(testEnvelope()); err != StorageNotAvailable {
+				t.Errorf("expected StorageNotAvailable while the backend is not running, got %v", err)
+			}
+		})
 	}
 }

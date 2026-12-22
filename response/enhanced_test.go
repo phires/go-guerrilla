@@ -106,3 +106,31 @@ func TestStringDoesNotWriteToTheResponse(t *testing.T) {
 		t.Errorf("unexpected response %q", got)
 	}
 }
+
+// A reply class is a promise to the sender: 4xx means "try again", 5xx means
+// "give up". Trouble on our side must not be answered with a 5xx, and what will
+// never work must not be answered with a 4xx.
+func TestFailureClasses(t *testing.T) {
+	cases := []struct {
+		name     string
+		response *Response
+		expect   string
+	}{
+		// our trouble: the sender keeps the mail and tries again
+		{"FailBackendNotRunning", Canned.FailBackendNotRunning, "451 4.3.0 Transaction failed - backend not running"},
+		{"FailBackendTransaction", Canned.FailBackendTransaction, "451 4.3.0 Error:"},
+		{"FailBackendTimeout", Canned.FailBackendTimeout, "451 4.3.0 Error: transaction timeout"},
+		{"FailReadErrorDataCmd", Canned.FailReadErrorDataCmd, "451 4.3.0 Error:"},
+		{"ErrorRcptCmd", Canned.ErrorRcptCmd, "451 4.3.0 Error: could not validate the recipient:"},
+		{"ErrorMailboxFull", Canned.ErrorMailboxFull, "452 4.2.2 Error: mailbox full:"},
+		{"ErrorShutdown", Canned.ErrorShutdown, "421 4.3.0 Server is shutting down. Please try again later. Sayonara!"},
+		// will not work the next time either
+		{"FailMessageSizeExceeded", Canned.FailMessageSizeExceeded, "552 5.3.4 Error:"},
+		{"FailRcptCmd", Canned.FailRcptCmd, "550 5.1.1 User unknown in local recipient table"},
+	}
+	for _, c := range cases {
+		if got := c.response.String(); got != c.expect {
+			t.Errorf("Canned.%s: expected %q, got %q", c.name, c.expect, got)
+		}
+	}
+}

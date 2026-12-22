@@ -3,6 +3,7 @@ package backends
 import (
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"io"
 	"sync"
 )
@@ -21,6 +22,8 @@ type fakeSQLExec struct {
 var fakeSQL struct {
 	sync.Mutex
 	execs []fakeSQLExec
+	// failExec makes every statement fail, like a database that went away
+	failExec bool
 }
 
 func init() {
@@ -38,6 +41,14 @@ func fakeSQLReset() {
 	fakeSQL.Lock()
 	defer fakeSQL.Unlock()
 	fakeSQL.execs = nil
+	fakeSQL.failExec = false
+}
+
+// fakeSQLFail makes the statements that follow fail, or succeed again
+func fakeSQLFail(fail bool) {
+	fakeSQL.Lock()
+	defer fakeSQL.Unlock()
+	fakeSQL.failExec = fail
 }
 
 type fakeSQLDriver struct{}
@@ -65,6 +76,9 @@ func (fakeSQLStmt) NumInput() int { return -1 }
 func (s fakeSQLStmt) Exec(args []driver.Value) (driver.Result, error) {
 	fakeSQL.Lock()
 	defer fakeSQL.Unlock()
+	if fakeSQL.failExec {
+		return nil, errors.New("the database has gone away")
+	}
 	fakeSQL.execs = append(fakeSQL.execs, fakeSQLExec{s.query, append([]driver.Value(nil), args...)})
 	return driver.RowsAffected(1), nil
 }
