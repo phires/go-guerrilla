@@ -236,8 +236,16 @@ func TestTLSConfig(t *testing.T) {
 	} else if c.CurvePreferences[0] != tls.CurveP521 && c.CurvePreferences[1] != tls.CurveP384 {
 		t.Error("c.CurvePreferences curves not setup")
 	}
-	if !strings.Contains(string(c.RootCAs.Subjects()[0]), "Mountain View") {
-		t.Error("c.RootCAs not correctly set")
+	// root_cas_file holds the CAs that client certificates are verified against.
+	// On a server that is ClientCAs; RootCAs is what a client verifies servers with.
+	if c.ClientCAs == nil {
+		t.Fatal("c.ClientCAs not set from root_cas_file")
+	}
+	if !strings.Contains(string(c.ClientCAs.Subjects()[0]), "Mountain View") {
+		t.Error("c.ClientCAs not correctly set")
+	}
+	if c.RootCAs != nil {
+		t.Error("c.RootCAs should not be set on a server")
 	}
 	if c.ClientAuth != tls.NoClientCert {
 		t.Error("c.ClientAuth should be tls.NoClientCert")

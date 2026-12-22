@@ -2,6 +2,7 @@ package guerrilla
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,12 @@ type ServerConfig struct {
 type ServerTLSConfig struct {
 	// TLS Protocols to use. [0] = min, [1]max
 	// Use Go's default if empty
+	//
+	// DEPRECATION NOTICE for Protocols, Ciphers and Curves: a name that is not
+	// known (see TLSProtocols, TLSCiphers, TLSCurves) is ignored, and the server
+	// logs a warning for it. An upcoming version will refuse such a config, as a
+	// misspelled name silently leaves the server with weaker settings than the
+	// config asks for.
 	Protocols []string `json:"protocols,omitempty"`
 	// TLS Ciphers to use.
 	// Use Go's default if empty
@@ -111,11 +118,20 @@ type ServerTLSConfig struct {
 	PrivateKeyFile string `json:"private_key_file"`
 	// PublicKeyFile path to cert (public key) chain in PEM format.
 	PublicKeyFile string `json:"public_key_file"`
-	// TLS Root cert authorities to use. "A PEM encoded CA's certificate file.
-	// Defaults to system's root CA file if empty
+	// RootCAs is the path to a PEM encoded file with the certificate authorities
+	// that the certificates of TLS clients are verified against, when the policy
+	// in ClientAuthType verifies them. Defaults to the system's root CAs if empty.
 	RootCAs string `json:"root_cas_file,omitempty"`
-	// declares the policy the server will follow for TLS Client Authentication.
-	// Use Go's default if empty
+	// ClientAuthType declares the policy the server will follow for TLS client
+	// authentication, one of the names in TLSClientAuthTypes: NoClientCert,
+	// RequestClientCert, RequireAnyClientCert, VerifyClientCertIfGiven or
+	// RequireAndVerifyClientCert. A name that isn't one of these is an error.
+	//
+	// If empty, the server does not ask clients for a certificate (NoClientCert) -
+	// unless RootCAs is set, then a certificate is verified if the client presents
+	// one (VerifyClientCertIfGiven). Asking every client for a certificate without
+	// having been told which CAs to trust only turns away the senders whose
+	// certificate the system's root CAs don't cover.
 	ClientAuthType string `json:"client_auth_type,omitempty"`
 	// The following used to watch certificate changes so that the TLS can be reloaded
 	_privateKeyFileMtime int64
@@ -507,6 +523,9 @@ func (sc *ServerConfig) Validate() error {
 		if _, err := tls.LoadX509KeyPair(sc.TLS.PublicKeyFile, sc.TLS.PrivateKeyFile); err != nil {
 			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %v", sc.ListenInterface, err))
 		}
+		if _, _, _, err := sc.TLS.clientAuth(); err != nil {
+			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %v", sc.ListenInterface, err))
+		}
 	}
 	for _, h := range sc.XClientAuthorizedHosts {
 		if _, err := parseIPOrPrefix(h); err != nil {
@@ -523,6 +542,67 @@ func (sc *ServerConfig) Validate() error {
 	}
 
 	return nil
+}
+
+// verifiesClientCert reports whether policy makes the server verify the
+// certificate that a TLS client presents
+func verifiesClientCert(policy tls.ClientAuthType) bool {
+	return policy == tls.VerifyClientCertIfGiven || policy == tls.RequireAndVerifyClientCert
+}
+
+// clientAuth works out how the server authenticates TLS clients: the policy, and
+// the CAs that a client's certificate is verified against (nil means the system's
+// root CAs).
+//
+// It fails closed where the config explicitly asks for client certificates to be
+// verified: an unknown client_auth_type, or a root_cas_file that cannot be used,
+// is an error. Carrying on would leave the server with a different policy, or
+// with different CAs, than the ones the operator believes are in force.
+//
+// Where nothing gets verified against root_cas_file, a file that cannot be used
+// is not worth refusing the config for. That case comes back as a warning to be
+// logged, and so does the one where the policy was only implied by root_cas_file:
+// the server then doesn't ask for client certificates at all.
+func (stc *ServerTLSConfig) clientAuth() (policy tls.ClientAuthType, cas *x509.CertPool, warning string, err error) {
+	explicit := stc.ClientAuthType != ""
+	switch {
+	case explicit:
+		var ok bool
+		if policy, ok = TLSClientAuthTypes[stc.ClientAuthType]; !ok {
+			return tls.NoClientCert, nil, "", fmt.Errorf("unknown client_auth_type %q", stc.ClientAuthType)
+		}
+	case stc.RootCAs != "":
+		policy = tls.VerifyClientCertIfGiven
+	default:
+		policy = tls.NoClientCert
+	}
+	if stc.RootCAs == "" {
+		return policy, nil, "", nil
+	}
+	cas, caErr := loadCertPool(stc.RootCAs)
+	switch {
+	case caErr == nil:
+		return policy, cas, "", nil
+	case !verifiesClientCert(policy):
+		return policy, nil, fmt.Sprintf("root_cas_file is ignored, it cannot be used: %v", caErr), nil
+	case explicit:
+		return tls.NoClientCert, nil, "", fmt.Errorf("client_auth_type %s needs root_cas_file, which cannot be used: %v", stc.ClientAuthType, caErr)
+	default:
+		return tls.NoClientCert, nil, fmt.Sprintf("client certificates are not asked for, root_cas_file cannot be used: %v", caErr), nil
+	}
+}
+
+// loadCertPool reads the PEM encoded certificates in file into a new pool
+func loadCertPool(file string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("no certificate found in %s", file)
+	}
+	return pool, nil
 }
 
 // Gets the timestamp of the TLS certificates. Returns a unix time of when they were last modified

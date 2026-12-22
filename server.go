@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -146,24 +144,38 @@ func (s *server) configureTLS() error {
 		}
 		tlsConfig := &tls.Config{
 			Certificates: []tls.Certificate{cert},
-			ClientAuth:   tls.VerifyClientCertIfGiven,
 			ServerName:   sConfig.Hostname,
 			MinVersion:   tls.VersionTLS10, // #nosec G402 -- we need to keep at least TLS1.0 for backward compatibility
+		}
+		// A name that we don't know is ignored, which leaves the server with other
+		// settings than the config asks for: a misspelled minimum version leaves it
+		// at TLS 1.0. Deprecated behaviour, kept so that existing configs keep
+		// working. An upcoming version will refuse the config instead.
+		unknown := func(option, name string) {
+			s.log().Warnf("DEPRECATED: server [%s] has the unknown name %q in tls.%s, it is ignored. "+
+				"An upcoming version will refuse to start with a name it does not know.",
+				sConfig.ListenInterface, name, option)
 		}
 		if len(sConfig.TLS.Protocols) > 0 {
 			if min, ok := TLSProtocols[sConfig.TLS.Protocols[0]]; ok {
 				tlsConfig.MinVersion = min
+			} else {
+				unknown("protocols", sConfig.TLS.Protocols[0])
 			}
 		}
 		if len(sConfig.TLS.Protocols) > 1 {
 			if max, ok := TLSProtocols[sConfig.TLS.Protocols[1]]; ok {
 				tlsConfig.MaxVersion = max
+			} else {
+				unknown("protocols", sConfig.TLS.Protocols[1])
 			}
 		}
 		if len(sConfig.TLS.Ciphers) > 0 {
 			for _, val := range sConfig.TLS.Ciphers {
 				if c, ok := TLSCiphers[val]; ok {
 					tlsConfig.CipherSuites = append(tlsConfig.CipherSuites, c)
+				} else {
+					unknown("ciphers", val)
 				}
 			}
 		}
@@ -171,25 +183,25 @@ func (s *server) configureTLS() error {
 			for _, val := range sConfig.TLS.Curves {
 				if c, ok := TLSCurves[val]; ok {
 					tlsConfig.CurvePreferences = append(tlsConfig.CurvePreferences, c)
+				} else {
+					unknown("curves", val)
 				}
 			}
 		}
-		if len(sConfig.TLS.RootCAs) > 0 {
-			caCert, err := os.ReadFile(sConfig.TLS.RootCAs)
-			if err != nil {
-				s.log().WithError(err).Errorf("failed opening TLSRootCAs file [%s]", sConfig.TLS.RootCAs)
-			} else {
-				caCertPool := x509.NewCertPool()
-				caCertPool.AppendCertsFromPEM(caCert)
-				tlsConfig.RootCAs = caCertPool
-			}
-
+		clientAuth, clientCAs, warning, err := sConfig.TLS.clientAuth()
+		if err != nil {
+			return fmt.Errorf("error in the TLS client authentication config: %s", err)
 		}
-		if len(sConfig.TLS.ClientAuthType) > 0 {
-			if ca, ok := TLSClientAuthTypes[sConfig.TLS.ClientAuthType]; ok {
-				tlsConfig.ClientAuth = ca
-			}
+		if warning != "" {
+			s.log().Warnf("server [%s]: %s", sConfig.ListenInterface, warning)
 		}
+		tlsConfig.ClientAuth = clientAuth
+		// ClientCAs is what a server verifies the certificates of its clients
+		// against. This used to be assigned to RootCAs, which is the client's side
+		// of it - what a client verifies a server with - and has no effect on a
+		// server: root_cas_file was ignored and client certificates were checked
+		// against the system's root CAs.
+		tlsConfig.ClientCAs = clientCAs
 		// Deprecated TLS 1.3
 		//tlsConfig.PreferServerCipherSuites = sConfig.TLS.PreferServerCipherSuites
 		tlsConfig.Rand = rand.Reader
