@@ -55,6 +55,9 @@ type server struct {
 	// listenerGuard guards access to it
 	listener      net.Listener
 	listenerGuard sync.Mutex
+	// listen opens the listener in Start, nil stands for net.Listen. The tests
+	// set it to get a listener of their own between the server and the network.
+	listen func(network, address string) (net.Listener, error)
 	// shutdownGuard serializes Shutdown calls, so that a second one can't wait for
 	// a closedListener signal that the first one already consumed
 	shutdownGuard  sync.Mutex
@@ -68,6 +71,41 @@ type server struct {
 	mainlogStore atomic.Value
 	backendStore atomic.Value
 	envelopePool *mail.Pool
+}
+
+// acceptBackoff paces the retries of an Accept that fails: 5ms after the first
+// failure, twice as long after each further one, up to a second. The same
+// schedule that net/http uses.
+//
+// Accept fails without delay for as long as its cause lasts. The usual cause is
+// that the process is out of file descriptors, which lasts until a client goes
+// away. Retrying at once turns that into a busy loop that writes a log line per
+// round.
+type acceptBackoff struct {
+	delay time.Duration
+}
+
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
+// next returns how long to wait before the next attempt
+func (b *acceptBackoff) next() time.Duration {
+	if b.delay == 0 {
+		b.delay = acceptBackoffMin
+	} else {
+		b.delay *= 2
+	}
+	if b.delay > acceptBackoffMax {
+		b.delay = acceptBackoffMax
+	}
+	return b.delay
+}
+
+// reset starts the schedule over, to be called when an Accept has succeeded
+func (b *acceptBackoff) reset() {
+	b.delay = 0
 }
 
 type allowedHosts struct {
@@ -339,7 +377,11 @@ func (s *server) setAllowedHosts(allowedHosts []string) {
 func (s *server) Start(startWG *sync.WaitGroup) error {
 	var clientID uint64 = 0
 
-	listener, err := net.Listen("tcp", s.listenInterface)
+	listen := s.listen
+	if listen == nil {
+		listen = net.Listen
+	}
+	listener, err := listen("tcp", s.listenInterface)
 	s.setListener(listener)
 	if err != nil {
 		s.setState(ServerStateStartError)
@@ -351,12 +393,13 @@ func (s *server) Start(startWG *sync.WaitGroup) error {
 	s.setState(ServerStateRunning)
 	startWG.Done() // start successful, don't wait for me
 
+	var backoff acceptBackoff
 	for {
 		s.log().Debugf("[%s] Waiting for a new client. Next Client ID: %d", s.listenInterface, clientID+1)
 		conn, err := listener.Accept()
 		clientID++
 		if err != nil {
-			if e, ok := err.(net.Error); ok && !e.Temporary() {
+			if errors.Is(err, net.ErrClosed) {
 				s.log().Infof("Server [%s] has stopped accepting new clients", s.listenInterface)
 				// the listener has been closed, wait for clients to exit
 				s.log().Infof("shutting down pool [%s]", s.listenInterface)
@@ -366,9 +409,17 @@ func (s *server) Start(startWG *sync.WaitGroup) error {
 				s.closedListener <- true
 				return nil
 			}
-			s.mainlog().WithError(err).Info("Temporary error accepting client")
+			// Every other error is taken to be one that passes - out of file
+			// descriptors, a connection that was reset before we got to it - and
+			// Accept is tried again, but not at once: see acceptBackoff. The pause
+			// also keeps the log to a line a second at most while the error lasts.
+			// A shutdown closes the listener, which the next Accept reports.
+			delay := backoff.next()
+			s.mainlog().WithError(err).Warnf("[%s] Error accepting client, retrying in %s", s.listenInterface, delay)
+			time.Sleep(delay)
 			continue
 		}
+		backoff.reset()
 		go func(p Poolable, borrowErr error) {
 			// the type assertion has to stay behind the error check: Borrow returns
 			// a nil Poolable when it gives up, and asserting on that panics
