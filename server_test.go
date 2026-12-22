@@ -2440,6 +2440,14 @@ type capturedMail struct {
 // what was saved so far.
 func captureSession(t *testing.T, sc *ServerConfig) (w *textproto.Writer, r *textproto.Reader, wg *sync.WaitGroup, mails func() []capturedMail) {
 	t.Helper()
+	return captureSessionWith(t, sc, backends.BackendConfig{"save_process": "TestCapture", "save_workers_size": 1})
+}
+
+// captureSessionWith is captureSession with a backend config of the caller's
+// choosing. The config has to have the TestCapture processor in its
+// save_process for mails to see anything.
+func captureSessionWith(t *testing.T, sc *ServerConfig, backendConfig backends.BackendConfig) (w *textproto.Writer, r *textproto.Reader, wg *sync.WaitGroup, mails func() []capturedMail) {
+	t.Helper()
 	var mu sync.Mutex
 	var saved []capturedMail
 	backends.Svc.AddProcessor("TestCapture", func() backends.Decorator {
@@ -2464,7 +2472,7 @@ func captureSession(t *testing.T, sc *ServerConfig) (w *textproto.Writer, r *tex
 	if logOpenError != nil {
 		mainlog.WithError(logOpenError).Errorf("Failed creating a logger for mock conn [%s]", sc.ListenInterface)
 	}
-	backend, err := backends.New(backends.BackendConfig{"save_process": "TestCapture", "save_workers_size": 1}, mainlog)
+	backend, err := backends.New(backendConfig, mainlog)
 	if err != nil {
 		t.Fatal("new backend failed because:", err)
 	}

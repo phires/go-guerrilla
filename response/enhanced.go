@@ -386,10 +386,13 @@ func init() {
 		Comment:      "OK: queued as",
 	}
 
+	// A timeout is not the message's fault, and the backend may well be saving it
+	// while we answer: a transient code, so that the sender tries again instead
+	// of bouncing a message that might arrive after all.
 	Canned.FailBackendTimeout = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Error: transaction timeout",
 	}
 

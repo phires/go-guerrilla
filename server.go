@@ -893,10 +893,19 @@ func (s *server) handleClient(client *client) {
 				if (to.IP != nil && !s.allowsIp(to.IP)) || (to.IP == nil && !s.allowsHost(to.Host)) {
 					client.sendResponse(r.ErrorRelayDenied, " ", to.Host)
 				} else {
+					// the transaction as it is without this recipient
+					state := client.sessionState()
 					client.PushRcpt(to)
 					rcptError := s.backend().ValidateRcpt(client.Envelope)
-					if rcptError != nil {
+					if client.envelopeBusy() {
+						// The validation timed out and a worker is still looking at the
+						// envelope. Don't take the recipient back out from under it, and
+						// don't wait for it: carry on with a copy of the transaction.
+						client.detachEnvelope(state)
+					} else if rcptError != nil {
 						client.PopRcpt()
+					}
+					if rcptError != nil {
 						client.sendResponse(r.FailRcptCmd, " ", rcptError.Error())
 					} else {
 						client.sendResponse(r.SuccessRcptCmd)
@@ -982,6 +991,9 @@ func (s *server) handleClient(client *client) {
 				break
 			}
 
+			// what belongs to the connection, the transaction ends here either way
+			state := client.sessionState()
+			state.mailFrom, state.rcptTo = mail.Address{}, nil
 			res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
 			if res.Code() < 300 {
 				client.messagesSent++
@@ -991,7 +1003,14 @@ func (s *server) handleClient(client *client) {
 			if s.isShuttingDown() {
 				client.state = ClientShutdown
 			}
-			client.resetTransaction()
+			if client.envelopeBusy() {
+				// The backend timed out and a worker is still saving the message.
+				// Waiting for it here would keep the reply from the client, and the
+				// session busy for as long as the worker takes.
+				client.detachEnvelope(state)
+			} else {
+				client.resetTransaction()
+			}
 
 		case ClientStartTLS:
 			if !client.TLS && sc.TLS.StartTLSOn {

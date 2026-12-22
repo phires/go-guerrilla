@@ -148,6 +148,66 @@ func (c *client) resetTransaction() {
 	c.Envelope.ResetTransaction()
 }
 
+// sessionState is what a session keeps of its envelope when it has to leave the
+// envelope behind, see detachEnvelope
+type sessionState struct {
+	remoteIP string
+	helo     string
+	tls      bool
+	esmtp    bool
+	mailFrom mail.Address
+	rcptTo   []mail.Address
+}
+
+// sessionState takes a snapshot of what the session keeps in its envelope. It
+// has to be taken before the envelope is handed to the backend: once the backend
+// timed out on it, a processor may still be reading and writing the envelope, so
+// the session must not touch it again.
+func (c *client) sessionState() sessionState {
+	return sessionState{
+		remoteIP: c.RemoteIP,
+		helo:     c.Helo,
+		tls:      c.TLS,
+		esmtp:    c.ESMTP,
+		mailFrom: c.MailFrom,
+		rcptTo:   c.RcptTo,
+	}
+}
+
+// envelopeBusy reports whether the backend still holds on to the envelope. The
+// gateway locks the envelope when it gives up waiting for a worker, and unlocks
+// it once that worker is done with it.
+func (c *client) envelopeBusy() bool {
+	if c.Envelope.TryLock() {
+		c.Envelope.Unlock()
+		return false
+	}
+	return true
+}
+
+// detachEnvelope gives the session a new envelope, set up from state, and leaves
+// the old one to the backend that is still working on it.
+//
+// The session used to wait for the backend instead: resetTransaction blocks until
+// the envelope is unlocked. That held the reply back which says that the backend
+// timed out, and with it the session, its goroutine and its slot in the pool, for
+// as long as the processor took - forever, if it never returned.
+//
+// The new envelope does not come from the pool. The old one keeps counting as
+// the borrowed one until the server returns the new one in its place, so the
+// pool's accounting stays as it is, and the old one is garbage once the backend
+// lets go of it.
+func (c *client) detachEnvelope(state sessionState) {
+	e := mail.NewEnvelope(state.remoteIP, c.ID)
+	e.Helo = state.helo
+	e.TLS = state.tls
+	e.ESMTP = state.esmtp
+	e.MailFrom = state.mailFrom
+	// a copy: the backing array of the old slice still belongs to the old envelope
+	e.RcptTo = append([]mail.Address{}, state.rcptTo...)
+	c.Envelope = e
+}
+
 // isInTransaction returns true if the connection is inside a transaction.
 // A transaction starts after a MAIL command gets issued by the client, which
 // includes MAIL FROM:<> - the null sender has no user, but it is marked as
