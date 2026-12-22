@@ -3,6 +3,7 @@ package mail
 import (
 	"fmt"
 	"io"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
@@ -225,4 +226,59 @@ func TestEncodedWordAhead(t *testing.T) {
 		t.Error("expecting an encoded word ahead")
 	}
 
+}
+
+// An envelope that goes back to the pool must not carry anything of its last
+// transaction to whoever borrows it next, and it must not go back while the
+// backend still works on it.
+func TestPoolReturnResetsEnvelope(t *testing.T) {
+	pool := NewPool(1)
+	e := pool.Borrow("192.0.2.1", 1)
+	e.Helo = "a.example.net"
+	e.MailFrom = Address{User: "alice", Host: "a.example.net"}
+	e.PushRcpt(Address{User: "bob", Host: "example.com"})
+	e.Data.WriteString("Subject: hi\n\nbody\n")
+	e.Subject = "hi"
+	e.Header = textproto.MIMEHeader{"Subject": []string{"hi"}}
+	e.Hashes = append(e.Hashes, "abc")
+	e.DeliveryHeader = "Received: x\n"
+	e.Values["k"] = "v"
+	pool.Return(e)
+
+	next := pool.Borrow("192.0.2.2", 2)
+	if next != e {
+		t.Fatal("expected the pool of one to hand the same envelope out again")
+	}
+	if !next.MailFrom.IsEmpty() || next.MailFrom.NullPath {
+		t.Errorf("the sender survived the pool: %+v", next.MailFrom)
+	}
+	if len(next.RcptTo) != 0 {
+		t.Errorf("the recipients survived the pool: %v", next.RcptTo)
+	}
+	if next.Data.Len() != 0 || next.Subject != "" || next.Header != nil || len(next.Hashes) != 0 ||
+		next.DeliveryHeader != "" || len(next.Values) != 0 {
+		t.Errorf("the message survived the pool: %+v", next)
+	}
+	if next.RemoteIP != "192.0.2.2" || next.Helo != "" {
+		t.Errorf("the envelope was not reseeded for the new connection: %q, %q", next.RemoteIP, next.Helo)
+	}
+
+	// the backend holds the lock while it processes the envelope
+	next.Lock()
+	returned := make(chan struct{})
+	go func() {
+		pool.Return(next)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		t.Fatal("the envelope went back to the pool while it was still locked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	next.Unlock()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the envelope did not go back to the pool after it was unlocked")
+	}
 }

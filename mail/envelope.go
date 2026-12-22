@@ -452,9 +452,16 @@ func (p *Pool) Borrow(remoteAddr string, clientID uint64) *Envelope {
 	return e
 }
 
-// Return returns an envelope back to the envelope pool
-// Make sure that envelope finished processing before calling this
+// Return returns an envelope back to the envelope pool.
+//
+// The envelope is reset first. Whoever borrows it next gets it as it is, and must
+// not find the sender and the recipients of a transaction that was still open
+// when the previous connection ended - Reseed only replaces what belongs to the
+// connection. ResetTransaction waits for the backend to let go of the envelope,
+// which also keeps an envelope out of the pool for as long as it's being
+// processed.
 func (p *Pool) Return(e *Envelope) {
+	e.ResetTransaction()
 	select {
 	case p.pool <- e:
 		//placed envelope back in pool

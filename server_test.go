@@ -2734,3 +2734,74 @@ func TestNullSenderStartsTransaction(t *testing.T) {
 		t.Errorf("expected the null sender to be an empty address, got %q", got[0].from)
 	}
 }
+
+// A session that ends in the middle of a transaction must leave nothing of it
+// behind. The envelope goes back to the pool and to the next connection, which
+// used to inherit the sender and the recipients: it could send DATA right away
+// and have its message delivered to the recipients of the session before it.
+func TestTransactionDoesNotLeakIntoNextSession(t *testing.T) {
+	defer cleanTestArtifacts(t)
+	sc := getMockServerConfig()
+	// no TLS in these sessions, so the server doesn't need the test certificate
+	sc.TLS.StartTLSOn = false
+	mainlog, logOpenError := log.GetLogger(sc.LogFile, "debug")
+	if logOpenError != nil {
+		mainlog.WithError(logOpenError).Errorf("Failed creating a logger for mock conn [%s]", sc.ListenInterface)
+	}
+	connA, server := getMockServerConn(sc, t)
+	_ = server.backend().Start()
+	defer func() { _ = server.backend().Shutdown() }()
+	// a pool of one: the second session gets the envelope of the first
+	pool := mail.NewPool(1)
+
+	session := func(conn *mocks.Conn, id uint64) (*client, *textproto.Writer, *textproto.Reader, *sync.WaitGroup) {
+		// hang up when the test is over, in case it failed in the middle of a session
+		t.Cleanup(func() { _ = conn.Client.Close() })
+		c := NewClient(conn.Server, id, mainlog, pool)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			server.handleClient(c)
+			wg.Done()
+		}()
+		r := textproto.NewReader(bufio.NewReader(conn.Client))
+		w := textproto.NewWriter(bufio.NewWriter(conn.Client))
+		if _, err := r.ReadLine(); err != nil {
+			t.Fatal("no greeting from server:", err)
+		}
+		return c, w, r, &wg
+	}
+
+	// session A opens a transaction and leaves, the way a recipient verification
+	// callout from another mail server does
+	a, w, r, wg := session(connA, 1)
+	expectReply(t, w, r, "EHLO a.example.net", "250")
+	for i := 0; i < 5; i++ { // the rest of the EHLO reply
+		if line, _ := r.ReadLine(); strings.HasPrefix(line, "250 ") {
+			break
+		}
+	}
+	expectReply(t, w, r, "MAIL FROM:<alice@a.example.net>", "250")
+	expectReply(t, w, r, "RCPT TO:<bob@test.com>", "250")
+	expectReply(t, w, r, "RCPT TO:<carol@test.com>", "250")
+	expectReply(t, w, r, "QUIT", "221")
+	waitFor(t, sessionEnd(wg), "the session to end")
+	// what server.Start does when handleClient returns
+	envelope := a.Envelope
+	pool.Return(envelope)
+
+	// session B sends neither HELO, MAIL nor RCPT
+	b, w, r, wg := session(mocks.NewConn(), 2)
+	if b.Envelope != envelope {
+		t.Fatal("the test needs session B to get the envelope of session A")
+	}
+	if len(b.RcptTo) != 0 || !b.MailFrom.IsEmpty() || b.isInTransaction() {
+		t.Errorf("session B starts with the transaction of session A: from %q, to %v", b.MailFrom.String(), b.RcptTo)
+	}
+	expectReply(t, w, r, "DATA", "503 5.5.1 Error: No recipients")
+	expectReply(t, w, r, "RCPT TO:<dave@test.com>", "503 5.5.1 Error: need MAIL command")
+	// its own MAIL command is not "nested" in anybody else's transaction
+	expectReply(t, w, r, "MAIL FROM:<mallory@evil.example>", "250")
+	expectReply(t, w, r, "QUIT", "221")
+	waitFor(t, sessionEnd(wg), "the session to end")
+}
