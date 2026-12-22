@@ -5,7 +5,6 @@ import (
 	"compress/zlib"
 	"database/sql"
 	"fmt"
-	"io"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -135,11 +134,13 @@ func (c *compressedData) String() string {
 		c.pool.Put(b)
 	}()
 
-	var r *bytes.Reader
 	w, _ := zlib.NewWriterLevel(b, zlib.BestSpeed)
-	r = bytes.NewReader(c.extraHeaders)
-	_, _ = io.Copy(w, r)
-	_, _ = io.Copy(w, c.data)
+	_, _ = w.Write(c.extraHeaders)
+	// Bytes() is a view of what the buffer holds, reading it consumes nothing.
+	// Copying from the buffer with io.Copy drained it: once redis had been handed
+	// the data, there was only the headers left to store in SQL when the write
+	// to redis failed - the very case that the SQL copy is there for.
+	_, _ = w.Write(c.data.Bytes())
 	_ = w.Close()
 	return b.String()
 }
