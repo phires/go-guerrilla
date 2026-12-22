@@ -393,14 +393,20 @@ func (g *guerrilla) subscribeEvents() {
 		// init a new backend, Revert to old backend config if it fails
 		if newBackend, newErr := backends.New(appConfig.BackendConfig, logger); newErr != nil {
 			logger.WithError(newErr).Error("Error while loading the backend")
+			// Neither the new config nor the old one could be brought up. That is no
+			// reason to exit, as this used to: a reload must not end the daemon and
+			// every session in it. The backend stays down and mail is turned away
+			// with a 4xx, the senders keep it, until a config that works is loaded.
 			err = g.backend().Reinitialize()
 			if err != nil {
-				logger.WithError(err).Fatal("failed to revert to old backend config")
+				logger.WithError(err).Error("failed to revert to old backend config, " +
+					"the backend is not running until a working config is loaded")
 				return
 			}
 			err = g.backend().Start()
 			if err != nil {
-				logger.WithError(err).Fatal("failed to start backend with old config")
+				logger.WithError(err).Error("failed to start backend with old config, " +
+					"the backend is not running until a working config is loaded")
 				return
 			}
 			logger.Info("reverted to old backend config")

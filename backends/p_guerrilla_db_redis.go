@@ -152,12 +152,16 @@ func (c *compressedData) clear() {
 }
 
 // prepares the sql query with the number of rows that can be batched with it
-func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) *sql.Stmt {
+//
+// It returns the error of db.Prepare. This used to be logged with Fatalf, which
+// exits: a database that restarted, or could not be reached for a moment, ended
+// the whole daemon and every session in it.
+func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) (*sql.Stmt, error) {
 	if rows == 0 {
 		panic("rows argument cannot be 0")
 	}
 	if g.cache[rows-1] != nil {
-		return g.cache[rows-1]
+		return g.cache[rows-1], nil
 	}
 	sqlstr := fmt.Sprintf("INSERT INTO %s (`date`, `to`, `from`, `subject`, `body`, `charset`, `mail`, `spam_score`, `hash`, `content_type`, `recipient`, `has_attach`, `ip_addr`, `return_path`, `is_tls`) VALUES ", g.config.Table) // #nosec G201 -- SQL injection safe
 	values := "(NOW(), ?, ?, ?, ? , 'UTF-8' , ?, 0, ?, '', ?, 0, ?, ?, ?)"
@@ -171,11 +175,11 @@ func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) *s
 	}
 	stmt, sqlErr := db.Prepare(sqlstr)
 	if sqlErr != nil {
-		Log().WithError(sqlErr).Fatalf("failed while db.Prepare(INSERT...)")
+		return nil, sqlErr
 	}
 	// cache it
 	g.cache[rows-1] = stmt
-	return stmt
+	return stmt, nil
 }
 
 func (g *GuerrillaDBAndRedisBackend) doQuery(c int, db *sql.DB, insertStmt *sql.Stmt, vals *[]interface{}) error {
@@ -195,7 +199,11 @@ func (g *GuerrillaDBAndRedisBackend) doQuery(c int, db *sql.DB, insertStmt *sql.
 		}
 	}()
 	// prepare the query used to insert when rows reaches batchMax
-	insertStmt = g.prepareInsertQuery(c, db)
+	insertStmt, execErr = g.prepareInsertQuery(c, db)
+	if execErr != nil {
+		Log().WithError(execErr).Error("failed while db.Prepare(INSERT...)")
+		return execErr
+	}
 	_, execErr = insertStmt.Exec(*vals...)
 	//if rand.Intn(2) == 1 {
 	//	return errors.New("uggabooka")
@@ -233,8 +241,12 @@ func (g *GuerrillaDBAndRedisBackend) insertQueryBatcher(
 		timeo = time.Duration(g.config.BatchTimeout)
 	}
 	t := time.NewTimer(timeo)
-	// prepare the query used to insert when rows reaches batchMax
-	insertStmt := g.prepareInsertQuery(GuerrillaDBAndRedisBatchMax, db)
+	// Prepare the query used to insert when rows reaches batchMax ahead of time.
+	// If that doesn't work now, it is tried again when there is a batch to insert.
+	insertStmt, prepareErr := g.prepareInsertQuery(GuerrillaDBAndRedisBatchMax, db)
+	if prepareErr != nil {
+		Log().WithError(prepareErr).Error("failed while db.Prepare(INSERT...), will try again with the first batch")
+	}
 	// inserts executes a batched insert query, clears the vals and resets the count
 	inserter := func(c int) {
 		if c > 0 {

@@ -139,3 +139,66 @@ func TestGuerrillaRedisDBSavesMail(t *testing.T) {
 		t.Error("backend did not shutdown because:", err)
 	}
 }
+
+// A database that cannot prepare the insert statement right now - it restarted,
+// it could not be reached - is a reason to try again, not to exit. The error
+// used to be logged with Fatalf, which ended the daemon and every session in it.
+func TestGuerrillaRedisDBSurvivesAFailingPrepare(t *testing.T) {
+	fakeSQLReset()
+	defer fakeSQLReset()
+	fakeSQLFailPrepare(true)
+	l, _ := log.GetLogger(log.OutputOff.String(), "info")
+	g, err := New(BackendConfig{
+		"save_process":         "GuerrillaRedisDB",
+		"save_workers_size":    1,
+		"mail_table":           "new_mail",
+		"sql_driver":           fakeSQLDriverName,
+		"sql_dsn":              "fake",
+		"redis_interface":      "127.0.0.1:6379",
+		"redis_expire_seconds": 7200,
+		"primary_mail_host":    "example.com",
+	}, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = g.Shutdown()
+		}
+	}()
+
+	// the query batcher prepares its statement when it starts, which fails
+	for deadline := time.Now().Add(3 * time.Second); fakeSQLFailedPrepares() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the query batcher never tried to prepare its statement")
+		}
+	}
+	// ... and we are still here. Once the database is back, mail is saved.
+	fakeSQLFailPrepare(false)
+	for i := 0; i < GuerrillaDBAndRedisBatchMax; i++ {
+		e := mail.NewEnvelope("192.0.2.1", uint64(i+1))
+		e.MailFrom = mail.Address{User: "sender", Host: "example.org"}
+		e.PushRcpt(mail.Address{User: fmt.Sprintf("user%d", i), Host: "example.com"})
+		e.Data.WriteString("Subject: test\n\nbody\n")
+		if res := g.Process(e, TaskSaveMail); res.Code() != 250 {
+			t.Fatalf("message %d was not saved, the processor said: %s", i+1, res)
+		}
+	}
+	var execs []fakeSQLExec
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if execs = fakeSQLExecs(); len(execs) > 0 {
+			break
+		}
+	}
+	if len(execs) != 1 {
+		t.Fatalf("expected the batch to arrive in 1 insert once the database was back, got %d", len(execs))
+	}
+	stopped = true
+	if err := g.Shutdown(); err != nil {
+		t.Error("backend did not shutdown because:", err)
+	}
+}

@@ -276,7 +276,7 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 
 		// if there was no result, but there's an error, then make a new result from the error
 		if status.err != nil {
-			if _, err := strconv.Atoi(status.err.Error()[:3]); err != nil {
+			if !startsWithReplyCode(status.err.Error()) {
 				return NewResult(response.Canned.FailBackendTransaction, response.SP, status.err)
 			}
 			return NewResult(status.err)
@@ -298,6 +298,26 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 		}()
 		return NewResult(response.Canned.FailBackendTimeout)
 	}
+}
+
+// startsWithReplyCode reports whether s begins with three digits, the way an
+// SMTP reply does. An error of a processor that does is used as the reply to the
+// client as it is.
+//
+// The check used to slice the first three bytes off the error's text without
+// looking how long it was. An error shorter than that - errors.New("no") -
+// panicked, and since Process runs on the goroutine of the client's connection,
+// where nothing recovered, it took the whole process down.
+func startsWithReplyCode(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateRcpt asks one of the workers to validate the recipient

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -460,12 +461,31 @@ func (s *server) Start(startWG *sync.WaitGroup) error {
 			}
 			continue
 		}
-		go func() {
-			s.handleClient(c)
-			s.envelopePool.Return(c.Envelope)
-			s.clientPool.Return(c)
-		}()
+		go s.serveClient(c)
 	}
+}
+
+// serveClient runs the session of c and gives the client back to the pool when
+// it is over.
+//
+// A panic in the session is recovered here. Nothing did that before, so a bug
+// anywhere between the first byte from a client and the reply of a processor did
+// not end one connection, it ended the process and with it every other session.
+// The connection is closed by handleClient on its way out. The client goes back
+// to the pool, it is set up again from scratch before it is used; the envelope
+// does not, whatever state the session left it in.
+func (s *server) serveClient(c *client) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log().Errorf("[%s] recovered from a panic in the session of client id %d: %v\n%s",
+				s.listenInterface, c.ID, r, debug.Stack())
+			// a new one in its place keeps the pool's count right
+			c.Envelope = mail.NewEnvelope("", c.ID)
+		}
+		s.envelopePool.Return(c.Envelope)
+		s.clientPool.Return(c)
+	}()
+	s.handleClient(c)
 }
 
 // refuseClient closes a connection that no client could be borrowed for. If
@@ -802,7 +822,8 @@ func (s *server) handleClient(client *client) {
 				params := bytes.Split(input, []byte{' '})
 				params = params[1:] // Remove "PROXY" prefix
 				if len(params) < 1 {
-					s.log().Fatal("logic error: because we check for \"PROXY \", including the trailing space, we should see at least one param")
+					// not Fatal: a connection handler has no business ending the process
+					s.log().Error("logic error: because we check for \"PROXY \", including the trailing space, we should see at least one param")
 					client.kill()
 					return
 				}

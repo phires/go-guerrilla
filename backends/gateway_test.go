@@ -529,3 +529,54 @@ func TestGatewayFailuresAreTransient(t *testing.T) {
 		})
 	}
 }
+
+// An error of a processor is turned into a reply whatever its text is. The
+// gateway used to slice the first three bytes off it to look for a reply code,
+// and panicked on a text shorter than that - on the goroutine of the client's
+// connection, which took the whole process down.
+func TestGatewayProcessorErrorsOfAnyLength(t *testing.T) {
+	var text string
+	Svc.AddProcessor("TestFailsWith", func() Decorator {
+		return func(p Processor) Processor {
+			return ProcessWith(func(e *mail.Envelope, task SelectTask) (Result, error) {
+				return nil, errors.New(text)
+			})
+		}
+	})
+	mainlog, _ := log.GetLogger(log.OutputOff.String(), "info")
+	g, err := New(BackendConfig{"save_process": "TestFailsWith", "save_workers_size": 1}, mainlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := g.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, c := range []struct{ err, expect string }{
+		{"", "451 4.3.0 Error: "},
+		{"x", "451 4.3.0 Error: x"},
+		{"no", "451 4.3.0 Error: no"},
+		{"55", "451 4.3.0 Error: 55"},
+		{"abc", "451 4.3.0 Error: abc"},
+		{"5x0 not a code", "451 4.3.0 Error: 5x0 not a code"},
+		// an error that starts with a reply code is the reply
+		{"550 5.7.1 go away", "550 5.7.1 go away"},
+		{"452", "452"},
+	} {
+		text = c.err
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("error %q: Process panicked: %v", c.err, r)
+				}
+			}()
+			if got := g.Process(testEnvelope(), TaskSaveMail).String(); got != c.expect {
+				t.Errorf("error %q: expected the reply %q, got %q", c.err, c.expect, got)
+			}
+		}()
+	}
+}

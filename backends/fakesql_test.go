@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -24,6 +25,9 @@ var fakeSQL struct {
 	execs []fakeSQLExec
 	// failExec makes every statement fail, like a database that went away
 	failExec bool
+	// failPrepare makes preparing an INSERT fail, failedPrepares counts how often
+	failPrepare    bool
+	failedPrepares int
 }
 
 func init() {
@@ -42,6 +46,22 @@ func fakeSQLReset() {
 	defer fakeSQL.Unlock()
 	fakeSQL.execs = nil
 	fakeSQL.failExec = false
+	fakeSQL.failPrepare = false
+	fakeSQL.failedPrepares = 0
+}
+
+// fakeSQLFailPrepare makes preparing INSERT statements fail, or work again
+func fakeSQLFailPrepare(fail bool) {
+	fakeSQL.Lock()
+	defer fakeSQL.Unlock()
+	fakeSQL.failPrepare = fail
+}
+
+// fakeSQLFailedPrepares returns how many INSERT statements could not be prepared
+func fakeSQLFailedPrepares() int {
+	fakeSQL.Lock()
+	defer fakeSQL.Unlock()
+	return fakeSQL.failedPrepares
 }
 
 // fakeSQLFail makes the statements that follow fail, or succeed again
@@ -57,9 +77,17 @@ func (fakeSQLDriver) Open(string) (driver.Conn, error) { return fakeSQLConn{}, n
 
 type fakeSQLConn struct{}
 
-func (fakeSQLConn) Prepare(query string) (driver.Stmt, error) { return fakeSQLStmt{query}, nil }
-func (fakeSQLConn) Close() error                              { return nil }
-func (fakeSQLConn) Begin() (driver.Tx, error)                 { return fakeSQLTx{}, nil }
+func (fakeSQLConn) Prepare(query string) (driver.Stmt, error) {
+	fakeSQL.Lock()
+	defer fakeSQL.Unlock()
+	if fakeSQL.failPrepare && strings.HasPrefix(query, "INSERT") {
+		fakeSQL.failedPrepares++
+		return nil, errors.New("the database has gone away")
+	}
+	return fakeSQLStmt{query}, nil
+}
+func (fakeSQLConn) Close() error              { return nil }
+func (fakeSQLConn) Begin() (driver.Tx, error) { return fakeSQLTx{}, nil }
 
 type fakeSQLTx struct{}
 
