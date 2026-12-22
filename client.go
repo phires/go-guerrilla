@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/textproto"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,12 +69,11 @@ type client struct {
 	// xclientReceived is set once the session has seen an XCLIENT command; only one is honoured
 	xclientReceived bool
 	// Response to be written to the client (for debugging)
-	response   bytes.Buffer
-	bufErr     error
-	conn       net.Conn
-	bufin      *smtpBufferedReader
-	bufout     *bufio.Writer
-	smtpReader *textproto.Reader
+	response bytes.Buffer
+	bufErr   error
+	conn     net.Conn
+	bufin    *smtpBufferedReader
+	bufout   *bufio.Writer
 	//lint:ignore U1000 unused
 	ar *adjustableLimitedReader
 	// guards access to conn
@@ -98,8 +96,6 @@ func NewClient(conn net.Conn, clientID uint64, logger log.Logger, envelope *mail
 		log:         logger,
 	}
 
-	// used for reading the DATA state
-	c.smtpReader = textproto.NewReader(c.bufin.Reader)
 	if err := conn.SetDeadline(time.Now().Add(initialConnDeadline)); err != nil {
 		c.log.WithError(err).Warn("could not set the initial deadline on the connection")
 	}

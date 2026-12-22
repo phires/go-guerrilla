@@ -907,6 +907,17 @@ func (s *server) handleClient(client *client) {
 					client.sendResponse(r.FailNoRecipientsDataCmd)
 					break
 				}
+				// DATA has to be the last command of a pipelined group (RFC 2920 3.1):
+				// the client must wait for our 354 before it sends the mail data. Input
+				// that is here already was not sent by a client that follows the
+				// protocol. It is what commands look like that were smuggled in through
+				// the body of another message, so don't guess what it's meant to be.
+				if client.bufin.Buffered() > 0 {
+					s.log().Warnf("[%s] input after the DATA command before it was answered, client id %d", client.RemoteIP, client.ID)
+					client.sendResponse(r.FailUnauthPipelining)
+					client.kill()
+					break
+				}
 				client.sendResponse(r.SuccessDataCmd)
 				client.state = ClientData
 
@@ -930,7 +941,7 @@ func (s *server) handleClient(client *client) {
 			// if the client goes a little over. Anything above will err
 			client.bufin.setLimit(sc.MaxSize + 1024000) // This a hard limit.
 
-			n, err := client.Data.ReadFrom(client.smtpReader.DotReader())
+			n, err := client.Data.ReadFrom(newDataReader(client.bufin.Reader))
 			if n > sc.MaxSize {
 				err = fmt.Errorf("maximum DATA size exceeded (%d)", sc.MaxSize)
 			}

@@ -2392,3 +2392,244 @@ func TestClientKillRace(t *testing.T) {
 		t.Error("the deprecated KilledAt field should have been reset by init()")
 	}
 }
+
+// capturedMail is what the backend was asked to save
+type capturedMail struct {
+	from string
+	rcpt []string
+	data string
+}
+
+// captureSession starts a session on a server whose backend keeps a copy of
+// every mail it is asked to save. The greeting is read already. mails returns
+// what was saved so far.
+func captureSession(t *testing.T, sc *ServerConfig) (w *textproto.Writer, r *textproto.Reader, wg *sync.WaitGroup, mails func() []capturedMail) {
+	t.Helper()
+	var mu sync.Mutex
+	var saved []capturedMail
+	backends.Svc.AddProcessor("TestCapture", func() backends.Decorator {
+		return func(p backends.Processor) backends.Processor {
+			return backends.ProcessWith(func(e *mail.Envelope, task backends.SelectTask) (backends.Result, error) {
+				if task == backends.TaskSaveMail {
+					m := capturedMail{from: e.MailFrom.String(), data: e.Data.String()}
+					for i := range e.RcptTo {
+						m.rcpt = append(m.rcpt, e.RcptTo[i].String())
+					}
+					mu.Lock()
+					saved = append(saved, m)
+					mu.Unlock()
+				}
+				return p.Process(e, task)
+			})
+		}
+	})
+	// no TLS in these sessions, so the server doesn't need the test certificate
+	sc.TLS.StartTLSOn = false
+	mainlog, logOpenError := log.GetLogger(sc.LogFile, "debug")
+	if logOpenError != nil {
+		mainlog.WithError(logOpenError).Errorf("Failed creating a logger for mock conn [%s]", sc.ListenInterface)
+	}
+	backend, err := backends.New(backends.BackendConfig{"save_process": "TestCapture", "save_workers_size": 1}, mainlog)
+	if err != nil {
+		t.Fatal("new backend failed because:", err)
+	}
+	if err := backend.Start(); err != nil {
+		t.Fatal("backend did not start because:", err)
+	}
+	t.Cleanup(func() { _ = backend.Shutdown() })
+	server, err := newServer(sc, backend, mainlog)
+	if err != nil {
+		t.Fatal("new server failed because:", err)
+	}
+	server.setAllowedHosts([]string{"test.com"})
+	conn := mocks.NewConn()
+	// A failed test may leave the session waiting for input, or for somebody to
+	// read its reply. Hanging up releases it.
+	t.Cleanup(func() { _ = conn.Client.Close() })
+	client := NewClient(conn.Server, 1, mainlog, mail.NewPool(5))
+	wg = &sync.WaitGroup{}
+	wg.Add(1)
+	go func() {
+		server.handleClient(client)
+		wg.Done()
+	}()
+	r = textproto.NewReader(bufio.NewReader(conn.Client))
+	w = textproto.NewWriter(bufio.NewWriter(conn.Client))
+	if _, err := r.ReadLine(); err != nil {
+		t.Fatal("no greeting from server:", err)
+	}
+	mails = func() []capturedMail {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]capturedMail(nil), saved...)
+	}
+	return w, r, wg, mails
+}
+
+// expectReply sends a command and fails the test unless the reply starts with
+// prefix. It stops the test at the first reply that is off: from there on the
+// client and the server disagree about where in the session they are.
+//
+// The command is written while the reply is being read, and neither is waited
+// for without a limit. The mocked connection is unbuffered in both directions:
+// a server that has a reply of its own to get rid of - to a command it found
+// in a message body, say - does not read, and a write that waits for it never
+// returns. This way such a reply is simply read as the wrong answer.
+func expectReply(t *testing.T, w *textproto.Writer, r *textproto.Reader, cmd string, prefix string) {
+	t.Helper()
+	written := sendRaw(w, cmd+"\r\n")
+	type reply struct {
+		line string
+		err  error
+	}
+	got := make(chan reply, 1)
+	go func() {
+		line, err := r.ReadLine()
+		got <- reply{line, err}
+	}()
+	rep := waitFor(t, got, fmt.Sprintf("the reply to %q", cmd))
+	if rep.err != nil || !strings.HasPrefix(rep.line, prefix) {
+		t.Fatalf("%q: expected a reply starting with %q, got %q, %v", cmd, prefix, rep.line, rep.err)
+	}
+	if err := waitFor(t, written, fmt.Sprintf("the server to read %q", cmd)); err != nil {
+		t.Fatalf("%q: %v", cmd, err)
+	}
+}
+
+// sendRaw writes data to the server as it is, in a goroutine of its own. The
+// mocked connection is unbuffered in both directions, so a write only returns
+// once the server has read all of it - which it never does if it stops reading
+// to send a reply. The returned channel gets the result of the write.
+func sendRaw(w *textproto.Writer, data string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.W.WriteString(data)
+		if err == nil {
+			err = w.W.Flush()
+		}
+		done <- err
+	}()
+	return done
+}
+
+// waitFor fails the test if what does not happen within a few seconds
+func waitFor[T any](t *testing.T, c <-chan T, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	return v
+}
+
+// sessionEnd returns a channel that is closed when handleClient has returned
+func sessionEnd(wg *sync.WaitGroup) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return done
+}
+
+// SMTP smuggling: the mail data ends with <CRLF>.<CRLF> and with nothing else.
+// The server used to end it on a lone dot whatever the line endings around it
+// were, so a message body that contained <LF>.<LF> (or <CRLF>.<LF>, <LF>.<CRLF>)
+// was cut there and its rest was executed as commands: a second message with an
+// envelope of the attacker's choosing, coming from the relay that forwarded the
+// first one.
+func TestDataEndOfDataSmuggling(t *testing.T) {
+	for _, eod := range []string{"\n.\n", "\r\n.\n", "\n.\r\n"} {
+		t.Run(fmt.Sprintf("%q", eod), func(t *testing.T) {
+			defer cleanTestArtifacts(t)
+			sc := getMockServerConfig()
+			w, r, wg, mails := captureSession(t, sc)
+
+			expectReply(t, w, r, "HELO relay.example.net", "250")
+			expectReply(t, w, r, "MAIL FROM:<honest@sender.example>", "250")
+			expectReply(t, w, r, "RCPT TO:<victim@test.com>", "250")
+			expectReply(t, w, r, "DATA", "354")
+			// what a relay would forward as the body of ONE message
+			body := "Subject: outer\r\n\r\nouter body" + eod +
+				"MAIL FROM:<ceo@bank.example>\r\n" +
+				"RCPT TO:<victim@test.com>\r\n" +
+				"DATA\r\n" +
+				"Subject: smuggled\r\n\r\nsmuggled body\r\n.\r\n"
+			written := sendRaw(w, body)
+			line, err := r.ReadLine()
+			if err != nil || !strings.HasPrefix(line, "250 2.0.0 OK: queued as") {
+				t.Fatalf("expected the message to be queued, got %q, %v", line, err)
+			}
+			// The server must have read the whole body as mail data before it
+			// answered. If it took the rest for commands, it is now busy answering
+			// those and has stopped reading.
+			if err := waitFor(t, written, "the server to read the whole message body"); err != nil {
+				t.Fatal(err)
+			}
+			// Nothing else may have been answered: the reply to QUIT has to be the
+			// very next line, not the reply to a smuggled MAIL command.
+			expectReply(t, w, r, "QUIT", "221")
+			waitFor(t, sessionEnd(wg), "the session to end")
+
+			got := mails()
+			if len(got) != 1 {
+				t.Fatalf("expected 1 message, the backend got %d: %+v", len(got), got)
+			}
+			if got[0].from != "honest@sender.example" {
+				t.Error("unexpected sender:", got[0].from)
+			}
+			want := "Subject: outer\n\nouter body\n" +
+				"MAIL FROM:<ceo@bank.example>\nRCPT TO:<victim@test.com>\nDATA\n" +
+				"Subject: smuggled\n\nsmuggled body\n"
+			if got[0].data != want {
+				t.Errorf("the rest of the body has to stay in the message\n got %q\nwant %q", got[0].data, want)
+			}
+		})
+	}
+}
+
+// DATA must be the last command of a pipelined group (RFC 2920 3.1): mail data
+// that arrives together with the DATA command was not sent by a client that
+// waited for the 354. Don't take it for a message.
+func TestDataPipelinedWithItsContent(t *testing.T) {
+	defer cleanTestArtifacts(t)
+	sc := getMockServerConfig()
+	w, r, wg, mails := captureSession(t, sc)
+
+	expectReply(t, w, r, "HELO client.example.net", "250")
+	expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "250")
+	written := sendRaw(w, "DATA\r\nSubject: early\r\n\r\nbody\r\n.\r\n")
+	line, err := r.ReadLine()
+	if err != nil || !strings.HasPrefix(line, "554 5.5.0 Error: SMTP protocol synchronization") {
+		t.Fatalf("expected 554 5.5.0 Error: SMTP protocol synchronization, got %q, %v", line, err)
+	}
+	// and the session is over
+	waitFor(t, sessionEnd(wg), "the session to end")
+	_ = waitFor(t, written, "the write to return")
+	if _, err := r.ReadLine(); err == nil {
+		t.Error("expected the server to hang up")
+	}
+	if got := mails(); len(got) != 0 {
+		t.Errorf("expected no message, the backend got %+v", got)
+	}
+
+	// pipelining the commands up to and including DATA is fine
+	w, r, wg, mails = captureSession(t, sc)
+	written = sendRaw(w, "HELO client.example.net\r\nMAIL FROM:<sender@example.net>\r\nRCPT TO:<victim@test.com>\r\nDATA\r\n")
+	for _, prefix := range []string{"250", "250", "250", "354"} {
+		if line, err := r.ReadLine(); err != nil || !strings.HasPrefix(line, prefix) {
+			t.Fatalf("expected a %s reply, got %q, %v", prefix, line, err)
+		}
+	}
+	if err := waitFor(t, written, "the server to read the pipelined commands"); err != nil {
+		t.Fatal(err)
+	}
+	expectReply(t, w, r, "Subject: in time\r\n\r\nbody\r\n.", "250 2.0.0 OK: queued as")
+	expectReply(t, w, r, "QUIT", "221")
+	waitFor(t, sessionEnd(wg), "the session to end")
+	if got := mails(); len(got) != 1 || got[0].data != "Subject: in time\n\nbody\n" {
+		t.Errorf("expected the pipelined session to deliver its message, the backend got %+v", got)
+	}
+}
