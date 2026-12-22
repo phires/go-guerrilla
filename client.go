@@ -149,8 +149,9 @@ func (c *client) resetTransaction() {
 }
 
 // isInTransaction returns true if the connection is inside a transaction.
-// A transaction starts after a MAIL command gets issued by the client.
-// Call resetTransaction to end the transaction
+// A transaction starts after a MAIL command gets issued by the client, which
+// includes MAIL FROM:<> - the null sender has no user, but it is marked as
+// NullPath. Call resetTransaction to end the transaction
 func (c *client) isInTransaction() bool {
 	if len(c.MailFrom.User) == 0 && !c.MailFrom.NullPath {
 		return false
@@ -266,8 +267,9 @@ func (c *client) parsePath(in []byte, p pathParser) (mail.Address, error) {
 	if err = p(in); err != nil {
 		return address, errors.New(response.Canned.FailInvalidAddress.String())
 	} else if c.parser.NullPath {
-		// bounce has empty from address
-		address = mail.Address{}
+		// A bounce has an empty from address. It still is a sender: NullPath is what
+		// tells "MAIL FROM:<> was received" apart from "no MAIL command yet".
+		address = mail.Address{NullPath: true, PathParams: c.parser.PathParams}
 	} else if len(c.parser.LocalPart) > rfc5321.LimitLocalPart {
 		err = errors.New(response.Canned.FailLocalPartTooLong.String())
 	} else if len(c.parser.Domain) > rfc5321.LimitDomain {

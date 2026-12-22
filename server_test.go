@@ -337,6 +337,12 @@ func TestGithubIssue197(t *testing.T) {
 	}
 	line, _ = r.ReadLine()
 
+	// RCPT is only accepted inside a transaction
+	if err := w.PrintfLine("MAIL FROM:<test@example.com>"); err != nil {
+		t.Error(err)
+	}
+	line, _ = r.ReadLine()
+
 	// Case 1
 	if err := w.PrintfLine("rcpt to: <hi@[1.1.1.1]>"); err != nil {
 		t.Error(err)
@@ -658,6 +664,11 @@ func TestGithubIssue199(t *testing.T) {
 	}
 	line, _ = r.ReadLine()
 
+	// RSET ended the transaction, RCPT needs a new one
+	if err := w.PrintfLine("MAIL FROM:<>"); err != nil {
+		t.Error(err)
+	}
+	line, _ = r.ReadLine()
 	if err := w.PrintfLine("RCPT TO: <\" al\\ph\\a \"@grr.la>"); err != nil {
 		t.Error(err)
 	}
@@ -676,6 +687,11 @@ func TestGithubIssue199(t *testing.T) {
 	}
 	line, _ = r.ReadLine()
 
+	// RSET ended the transaction, RCPT needs a new one
+	if err := w.PrintfLine("MAIL FROM:<>"); err != nil {
+		t.Error(err)
+	}
+	line, _ = r.ReadLine()
 	if err := w.PrintfLine("RCPT TO: <\"alpha\"@grr.la>"); err != nil {
 		t.Error(err)
 	}
@@ -691,6 +707,11 @@ func TestGithubIssue199(t *testing.T) {
 	}
 	line, _ = r.ReadLine()
 
+	// RSET ended the transaction, RCPT needs a new one
+	if err := w.PrintfLine("MAIL FROM:<>"); err != nil {
+		t.Error(err)
+	}
+	line, _ = r.ReadLine()
 	if err := w.PrintfLine("RCPT TO: <\"a\\l\\pha\"@grr.la>"); err != nil {
 		t.Error(err)
 	}
@@ -790,6 +811,12 @@ func TestGithubIssue201(t *testing.T) {
 	//	fmt.Println(line)
 	w := textproto.NewWriter(bufio.NewWriter(conn.Client))
 	if err := w.PrintfLine("HELO test"); err != nil {
+		t.Error(err)
+	}
+	line, _ = r.ReadLine()
+
+	// RCPT is only accepted inside a transaction
+	if err := w.PrintfLine("MAIL FROM:<test@example.com>"); err != nil {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
@@ -2631,5 +2658,79 @@ func TestDataPipelinedWithItsContent(t *testing.T) {
 	waitFor(t, sessionEnd(wg), "the session to end")
 	if got := mails(); len(got) != 1 || got[0].data != "Subject: in time\n\nbody\n" {
 		t.Errorf("expected the pipelined session to deliver its message, the backend got %+v", got)
+	}
+}
+
+// RFC 5321 3.3: "If a RCPT command appears without a previous MAIL command, the
+// server MUST return a 503". It used to answer 250, and DATA then took a message
+// that had no sender at all.
+func TestRcptAndDataRequireMail(t *testing.T) {
+	defer cleanTestArtifacts(t)
+	sc := getMockServerConfig()
+	w, r, wg, mails := captureSession(t, sc)
+
+	// not even a HELO
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "503 5.5.1 Error: need MAIL command")
+	expectReply(t, w, r, "DATA", "503 5.5.1 Error: No recipients")
+	expectReply(t, w, r, "HELO client.example.net", "250")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "503 5.5.1 Error: need MAIL command")
+	expectReply(t, w, r, "DATA", "503 5.5.1 Error: No recipients")
+
+	// a MAIL command that was refused does not start a transaction
+	expectReply(t, w, r, "MAIL FROM:no-brackets@example.net", "501")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "503 5.5.1 Error: need MAIL command")
+
+	// RSET ends the transaction
+	expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
+	expectReply(t, w, r, "RSET", "250")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "503 5.5.1 Error: need MAIL command")
+
+	// with a sender: a recipient is accepted, and DATA still wants one
+	expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
+	expectReply(t, w, r, "DATA", "503 5.5.1 Error: No recipients")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "250")
+	expectReply(t, w, r, "DATA", "354")
+	expectReply(t, w, r, "Subject: ok\r\n\r\nbody\r\n.", "250 2.0.0 OK: queued as")
+
+	// the message ended the transaction
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "503 5.5.1 Error: need MAIL command")
+	expectReply(t, w, r, "QUIT", "221")
+	waitFor(t, sessionEnd(wg), "the session to end")
+
+	got := mails()
+	if len(got) != 1 || got[0].from != "sender@example.net" {
+		t.Errorf("expected exactly the one message with a sender, the backend got %+v", got)
+	}
+}
+
+// MAIL FROM:<> starts a transaction like any other MAIL command. The null sender
+// used to be stored as an empty address, which is what "no MAIL command yet"
+// looks like: a second MAIL was accepted, and so was an XCLIENT in the middle of
+// the transaction.
+func TestNullSenderStartsTransaction(t *testing.T) {
+	defer cleanTestArtifacts(t)
+	sc := getMockServerConfig()
+	sc.XClientOn = true
+	w, r, wg, mails := captureSession(t, sc)
+
+	expectReply(t, w, r, "HELO client.example.net", "250")
+	expectReply(t, w, r, "MAIL FROM:<>", "250")
+	expectReply(t, w, r, "MAIL FROM:<second@example.net>", "503 5.5.1 Error: nested MAIL command")
+	expectReply(t, w, r, "XCLIENT ADDR=198.51.100.7", "503 5.5.1 Error: MAIL transaction in progress")
+	expectReply(t, w, r, "RCPT TO:<victim@test.com>", "250")
+	expectReply(t, w, r, "DATA", "354")
+	expectReply(t, w, r, "Subject: bounce\r\n\r\nbody\r\n.", "250 2.0.0 OK: queued as")
+	// the transaction is over, the next one may have a sender
+	expectReply(t, w, r, "MAIL FROM:<second@example.net>", "250")
+	expectReply(t, w, r, "QUIT", "221")
+	waitFor(t, sessionEnd(wg), "the session to end")
+
+	got := mails()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 message, the backend got %+v", got)
+	}
+	// a bounce has an empty sender
+	if got[0].from != "" {
+		t.Errorf("expected the null sender to be an empty address, got %q", got[0].from)
 	}
 }

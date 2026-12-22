@@ -125,6 +125,7 @@ type Responses struct {
 	FailLineTooLong              *Response
 	FailNestedMailCmd            *Response
 	FailNoSenderDataCmd          *Response
+	FailNoSenderRcptCmd          *Response
 	FailUnauthPipelining         *Response
 	FailNoRecipientsDataCmd      *Response
 	FailUnrecognizedCmd          *Response
@@ -252,6 +253,13 @@ func init() {
 		BasicCode:    503,
 		Class:        ClassPermanentFailure,
 		Comment:      "Error: No sender",
+	}
+
+	Canned.FailNoSenderRcptCmd = &Response{
+		EnhancedCode: InvalidCommand,
+		BasicCode:    503,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: need MAIL command",
 	}
 
 	Canned.FailUnauthPipelining = &Response{

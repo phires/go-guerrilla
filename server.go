@@ -857,13 +857,16 @@ func (s *server) handleClient(client *client) {
 					s.log().WithError(err).Error("MAIL parse error", "["+string(input[10:])+"]")
 					client.sendResponse(err)
 					break
-				} else if client.parser.NullPath {
-					// bounce has empty from address
-					client.MailFrom = mail.Address{}
 				}
 				client.sendResponse(r.SuccessMailCmd)
 
 			case cmdRCPT.match(cmd):
+				// RFC 5321 3.3: "If a RCPT command appears without a previous MAIL
+				// command, the server MUST return a 503"
+				if !client.isInTransaction() {
+					client.sendResponse(r.FailNoSenderRcptCmd)
+					break
+				}
 				if len(client.RcptTo) > rfc5321.LimitRecipients {
 					client.sendResponse(r.ErrorTooManyRecipients)
 					break
@@ -905,6 +908,12 @@ func (s *server) handleClient(client *client) {
 			case cmdDATA.match(cmd):
 				if len(client.RcptTo) == 0 {
 					client.sendResponse(r.FailNoRecipientsDataCmd)
+					break
+				}
+				// RCPT insists on a sender, so recipients without one should not exist.
+				// If they ever do, don't take a message for them.
+				if !client.isInTransaction() {
+					client.sendResponse(r.FailNoSenderDataCmd)
 					break
 				}
 				// DATA has to be the last command of a pipelined group (RFC 2920 3.1):
