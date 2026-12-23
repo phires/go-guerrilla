@@ -383,6 +383,10 @@ func TestRFC2821LimitRecipients(t *testing.T) {
 			if _, err := Command(conn, bufin, "HELO localtester"); err != nil {
 				t.Error("Hello command failed", err.Error())
 			}
+			// RCPT is only accepted inside a transaction
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+				t.Error("MAIL FROM command failed", err.Error())
+			}
 
 			for i := 0; i < 101; i++ {
 				//fmt.Println(fmt.Sprintf("RCPT TO:test%d@grr.la", i))
@@ -431,6 +435,10 @@ func TestRFC2832LimitLocalPart(t *testing.T) {
 			// client goes into command state
 			if _, err := Command(conn, bufin, "HELO localtester"); err != nil {
 				t.Error("Hello command failed", err.Error())
+			}
+			// RCPT is only accepted inside a transaction
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+				t.Error("MAIL FROM command failed", err.Error())
 			}
 			// repeat > 64 characters in local part
 			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@grr.la>", strings.Repeat("a", rfc5321.LimitLocalPart+1)))
@@ -484,6 +492,10 @@ func TestRFC2821LimitPath(t *testing.T) {
 			if _, err := Command(conn, bufin, "HELO localtester"); err != nil {
 				t.Error("Hello command failed", err.Error())
 			}
+			// RCPT is only accepted inside a transaction
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+				t.Error("MAIL FROM command failed", err.Error())
+			}
 			// repeat > 256 characters in local part
 			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@grr.la>", strings.Repeat("a", 257-7)))
 			if err != nil {
@@ -532,6 +544,10 @@ func TestRFC2821LimitDomain(t *testing.T) {
 			// client goes into command state
 			if _, err := Command(conn, bufin, "HELO localtester"); err != nil {
 				t.Error("Hello command failed", err.Error())
+			}
+			// RCPT is only accepted inside a transaction
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+				t.Error("MAIL FROM command failed", err.Error())
 			}
 			// repeat > 64 characters in local part
 			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<a@%s.l>", strings.Repeat("a", 255-2)))
@@ -1028,7 +1044,7 @@ func TestDataMaxLength(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 
-			_, err = Command(conn, bufin, "MAIL FROM:test@grr.la")
+			_, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -1052,7 +1068,8 @@ func TestDataMaxLength(t *testing.T) {
 				t.Error("command failed", err.Error())
 			}
 			//expected := "500 Line too long"
-			expected := "451 4.3.0 Error: maximum DATA size exceeded"
+			// a permanent failure: the message is just as big on the next attempt
+			expected := "552 5.3.4 Error: maximum message size exceeded"
 			if strings.Index(response, expected) != 0 {
 				t.Error("Server did not respond with", expected, ", it said:"+response)
 			}

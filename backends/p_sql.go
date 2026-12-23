@@ -244,6 +244,20 @@ func SQL() Decorator {
 					body = "redis"
 				}
 
+				// The `mail` column is the same for every recipient, get it once: with a
+				// compressor that is compressing the whole email, which there is no point
+				// in repeating for each of them.
+				var mailData string
+				switch {
+				case body == "redis":
+					// data already saved in redis
+				case co != nil:
+					// use a compressor (automatically adds e.DeliveryHeader)
+					mailData = co.String()
+				default:
+					mailData = e.String()
+				}
+
 				for i := range e.RcptTo {
 
 					// use the To header, otherwise rcpt to
@@ -276,16 +290,7 @@ func SQL() Decorator {
 						body, // body describes how to interpret the data, eg 'redis' means stored in redis, and 'gzip' stored in mysql, using gzip compression
 					)
 					// `mail` column
-					if body == "redis" {
-						// data already saved in redis
-						vals = append(vals, "")
-					} else if co != nil {
-						// use a compressor (automatically adds e.DeliveryHeader)
-						vals = append(vals, co.String())
-
-					} else {
-						vals = append(vals, e.String())
-					}
+					vals = append(vals, mailData)
 
 					vals = append(vals,
 						hash, // hash (redis hash if saved in redis)
@@ -305,7 +310,8 @@ func SQL() Decorator {
 					stmt := s.prepareInsertQuery(1, db)
 					err := s.doQuery(1, db, stmt, &vals)
 					if err != nil {
-						return NewResult("554 Error: could not save email"), StorageError
+						// the sender is to try again, the query may well work the next time
+						return NewResult(response.Canned.FailBackendTransaction, response.SP, "could not save email"), StorageError
 					}
 				}
 			case TaskValidateRcpt:

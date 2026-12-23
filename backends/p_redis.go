@@ -58,6 +58,18 @@ func (r *RedisProcessor) redisConnection(redisInterface string) (err error) {
 	return nil
 }
 
+// disconnect closes the connection and forgets it, so that the next call to
+// redisConnection dials a new one. To be called whenever a command failed: the
+// connection may be dead for good (redis restarted, a failover, a network fault),
+// and holding on to it would fail every message until the daemon is restarted.
+func (r *RedisProcessor) disconnect() {
+	if r.conn != nil {
+		_ = r.conn.Close()
+	}
+	r.conn = nil
+	r.isConnected = false
+}
+
 // The redis decorator stores the email data in redis
 
 func Redis() Decorator {
@@ -112,6 +124,8 @@ func Redis() Decorator {
 					_, doErr := redisClient.conn.Do("SETEX", hash, config.RedisExpireSeconds, stringer)
 					if doErr != nil {
 						Log().WithError(doErr).Warn("Error while SETEX to redis")
+						// don't reuse the connection, dial a new one for the next message
+						redisClient.disconnect()
 						result := NewResult(response.Canned.FailBackendTransaction)
 						return result, doErr
 					}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"runtime/debug"
@@ -17,6 +18,12 @@ import (
 
 var ErrProcessorNotFound error
 
+// ErrShutdownTimeout is returned by Shutdown when a worker is still inside a
+// processor after the grace period. The gateway is left in BackendStateError: it
+// refuses new work, and Shutdown can be called again to finish the job once the
+// worker has returned.
+var ErrShutdownTimeout = errors.New("backend shutdown timed out: a worker is still processing")
+
 // A backend gateway is a proxy that implements the Backend interface.
 // It is used to start multiple goroutine workers for saving mail, and then distribute email saving to the workers
 // via a channel. Shutting down via Shutdown() will stop all workers.
@@ -25,17 +32,113 @@ type BackendGateway struct {
 	// channel for distributing envelopes to workers
 	conveyor chan *workerMsg
 
-	// waits for backend workers to start/stop
-	wg           sync.WaitGroup
+	// workStoppers holds one channel per running worker, closing it tells the
+	// worker to stop. Set by Start, cleared by stopWorkers.
 	workStoppers []chan bool
-	processors   []Processor
-	validators   []Processor
+	// workersStopped is closed once every worker that the last Start launched has
+	// returned. Each Start makes a new one, so a worker that outlives a timed-out
+	// Shutdown can never be counted towards the next generation of workers.
+	workersStopped chan struct{}
+	processors     []Processor
+	validators     []Processor
 
-	// controls access to state
+	// controls access to the gateway's configuration and worker set
 	sync.Mutex
-	State    backendState
+
+	// State mirrors the gateway's state for callers that read it directly.
+	// It's only ever written while holding the mutex.
+	//
+	// Deprecated: reading this field is not goroutine safe, it may be torn or
+	// stale when the gateway changes state concurrently. Use GetState() instead.
+	State backendState
+
+	// state is the authoritative copy of the gateway's state. Process and
+	// ValidateRcpt read it on the hot path without taking the mutex, so it's
+	// accessed atomically. Use GetState() / setState().
+	state atomic.Int32
+
+	// shutdownSignal stores a chan struct{} that gets closed when the gateway
+	// shuts down, and is replaced by a fresh one on Initialize so that the gateway
+	// can be reused. Closing it releases everything that waits to put a message on
+	// the conveyor. Stored atomically because Process must not take the mutex:
+	// Shutdown holds it across wg.Wait().
+	shutdownSignal atomic.Value
+
 	config   BackendConfig
 	gwConfig *GatewayConfig
+}
+
+// shutdownChan returns the channel that is closed when the gateway shuts down.
+// Returns nil for a gateway that was never initialized - receiving from a nil
+// channel blocks forever, which is the safe default for a select case.
+func (gw *BackendGateway) shutdownChan() <-chan struct{} {
+	if sig, ok := gw.shutdownSignal.Load().(chan struct{}); ok {
+		return sig
+	}
+	return nil
+}
+
+// signalShutdown releases everything that waits on the conveyor. The caller must
+// hold the mutex. Safe to call again for the same shutdown: Shutdown gets retried
+// after it timed out or after a processor failed to shut down.
+func (gw *BackendGateway) signalShutdown() {
+	if sig, ok := gw.shutdownSignal.Load().(chan struct{}); ok && sig != nil {
+		select {
+		case <-sig:
+			// already signalled
+		default:
+			close(sig)
+		}
+	}
+}
+
+// isShuttingDown reports whether the shutdown signal has already been given.
+// Used to give the shutdown priority over an otherwise ready conveyor: a select
+// picks a random ready case, and a buffered conveyor stays writable even when
+// there is no worker left to read from it.
+func (gw *BackendGateway) isShuttingDown() bool {
+	select {
+	case <-gw.shutdownChan():
+		return true
+	default:
+		return false
+	}
+}
+
+// drainConveyor answers every message that is still queued. Called once the
+// workers are gone, so that a caller whose message made it into the buffer just
+// before the shutdown gets a result instead of waiting out its whole timeout and
+// leaking a drain goroutine plus a locked envelope.
+//
+// Every queued message has exactly one waiter - either the caller itself or its
+// drain goroutine - but the send is guarded by a short timeout anyway, so that a
+// broken invariant cannot wedge Shutdown while it holds the mutex.
+func (gw *BackendGateway) drainConveyor() {
+	for {
+		select {
+		case msg := <-gw.conveyor:
+			select {
+			case msg.notifyMe <- &notifyMsg{err: StorageNotAvailable}:
+			case <-time.After(time.Second):
+				Log().Error("could not notify a queued message during shutdown")
+			}
+		default:
+			return
+		}
+	}
+}
+
+// GetState returns the gateway's current state, goroutine safe
+func (gw *BackendGateway) GetState() backendState {
+	return backendState(gw.state.Load())
+}
+
+// setState stores the gateway's state, goroutine safe.
+// The caller is expected to hold gw.Mutex, so that the deprecated State field
+// keeps the same single-writer guarantee it always had.
+func (gw *BackendGateway) setState(state backendState) {
+	gw.state.Store(int32(state))
+	gw.State = state
 }
 
 type GatewayConfig struct {
@@ -128,14 +231,32 @@ func (w *workerMsg) reset(e *mail.Envelope, task SelectTask) {
 
 // Process distributes an envelope to one of the backend workers with a TaskSaveMail task
 func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
-	if gw.State != BackendStateRunning {
-		return NewResult(response.Canned.FailBackendNotRunning, response.SP, gw.State)
+	if gw.GetState() != BackendStateRunning || gw.isShuttingDown() {
+		return NewResult(response.Canned.FailBackendNotRunning, response.SP, gw.GetState())
 	}
 	// borrow a workerMsg from the pool
 	workerMsg := workerMsgPool.Get().(*workerMsg)
 	workerMsg.reset(e, task)
-	// place on the channel so that one of the save mail workers can pick it up
-	gw.conveyor <- workerMsg
+	// One timer for the whole operation, so that a slow enqueue plus a slow save
+	// cannot add up to twice the configured timeout.
+	timer := time.NewTimer(gw.saveTimeout())
+	defer timer.Stop()
+	// place on the channel so that one of the save mail workers can pick it up.
+	// The conveyor only buffers workersSize messages, so this send blocks as soon
+	// as the workers fall behind - it needs the same timeout as the answer below.
+	select {
+	case gw.conveyor <- workerMsg:
+	case <-timer.C:
+		Log().Error("Backend has timed out while queueing email")
+		// nobody took the message, so it's safe to recycle right away
+		workerMsgPool.Put(workerMsg)
+		return NewResult(response.Canned.FailBackendTimeout)
+	case <-gw.shutdownChan():
+		// the gateway shut down after we read the state above, don't park on a
+		// conveyor that no worker reads any more
+		workerMsgPool.Put(workerMsg)
+		return NewResult(response.Canned.FailBackendNotRunning, response.SP, gw.GetState())
+	}
 	// wait for the save to complete
 	// or timeout
 	select {
@@ -155,7 +276,7 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 
 		// if there was no result, but there's an error, then make a new result from the error
 		if status.err != nil {
-			if _, err := strconv.Atoi(status.err.Error()[:3]); err != nil {
+			if !startsWithReplyCode(status.err.Error()) {
 				return NewResult(response.Canned.FailBackendTransaction, response.SP, status.err)
 			}
 			return NewResult(status.err)
@@ -166,7 +287,7 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 		Log().Error(err)
 		return NewResult(response.Canned.FailBackendTransaction, response.SP, err)
 
-	case <-time.After(gw.saveTimeout()):
+	case <-timer.C:
 		Log().Error("Backend has timed out while saving email")
 		e.Lock() // lock the envelope - it's still processing here, we don't want the server to recycle it
 		go func() {
@@ -179,10 +300,30 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 	}
 }
 
+// startsWithReplyCode reports whether s begins with three digits, the way an
+// SMTP reply does. An error of a processor that does is used as the reply to the
+// client as it is.
+//
+// The check used to slice the first three bytes off the error's text without
+// looking how long it was. An error shorter than that - errors.New("no") -
+// panicked, and since Process runs on the goroutine of the client's connection,
+// where nothing recovered, it took the whole process down.
+func startsWithReplyCode(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateRcpt asks one of the workers to validate the recipient
 // Only the last recipient appended to e.RcptTo will be validated.
 func (gw *BackendGateway) ValidateRcpt(e *mail.Envelope) RcptError {
-	if gw.State != BackendStateRunning {
+	if gw.GetState() != BackendStateRunning || gw.isShuttingDown() {
 		return StorageNotAvailable
 	}
 	if _, ok := gw.validators[0].(NoopProcessor); ok {
@@ -192,7 +333,20 @@ func (gw *BackendGateway) ValidateRcpt(e *mail.Envelope) RcptError {
 	// place on the channel so that one of the save mail workers can pick it up
 	workerMsg := workerMsgPool.Get().(*workerMsg)
 	workerMsg.reset(e, TaskValidateRcpt)
-	gw.conveyor <- workerMsg
+	// one timer for the whole operation, see Process
+	timer := time.NewTimer(gw.validateRcptTimeout())
+	defer timer.Stop()
+	select {
+	case gw.conveyor <- workerMsg:
+	case <-timer.C:
+		Log().Error("Backend has timed out while queueing rcpt validation")
+		// nobody took the message, so it's safe to recycle right away
+		workerMsgPool.Put(workerMsg)
+		return StorageTimeout
+	case <-gw.shutdownChan():
+		workerMsgPool.Put(workerMsg)
+		return StorageNotAvailable
+	}
 	// wait for the validation to complete
 	// or timeout
 	select {
@@ -203,7 +357,7 @@ func (gw *BackendGateway) ValidateRcpt(e *mail.Envelope) RcptError {
 		}
 		return nil
 
-	case <-time.After(gw.validateRcptTimeout()):
+	case <-timer.C:
 		e.Lock()
 		go func() {
 			<-workerMsg.notifyMe
@@ -215,27 +369,43 @@ func (gw *BackendGateway) ValidateRcpt(e *mail.Envelope) RcptError {
 	}
 }
 
-// Shutdown shuts down the backend and leaves it in BackendStateShuttered state
+// Shutdown shuts down the backend and leaves it in BackendStateShuttered state.
+//
+// A worker that is inside a processor cannot be interrupted, so Shutdown gives
+// the workers a grace period to finish and returns ErrShutdownTimeout if one of
+// them is still busy after it. It used to wait without a limit while holding the
+// gateway's mutex: a single stuck processor wedged the shutdown, every config
+// reload and with it the signal handler. After a timeout the gateway is in
+// BackendStateError and keeps refusing work; call Shutdown again to complete it.
 func (gw *BackendGateway) Shutdown() error {
 	gw.Lock()
 	defer gw.Unlock()
-	if gw.State != BackendStateShuttered {
+	if gw.GetState() != BackendStateShuttered {
+		// release anything that is waiting to put a message on the conveyor before
+		// the workers go away, otherwise it would wait for a reader that never comes
+		gw.signalShutdown()
 		// send a signal to all workers
 		gw.stopWorkers()
-		// wait for workers to stop
-		gw.wg.Wait()
+		// wait for workers to stop, but not forever
+		if !gw.waitForWorkers() {
+			gw.setState(BackendStateError)
+			return ErrShutdownTimeout
+		}
+		// nothing reads the conveyor from here on, so answer whatever is still
+		// queued rather than leaving those callers to wait out their timeout
+		gw.drainConveyor()
 		// call shutdown on all processor shutdowners
 		if err := Svc.shutdown(); err != nil {
 			return err
 		}
-		gw.State = BackendStateShuttered
+		gw.setState(BackendStateShuttered)
 	}
 	return nil
 }
 
 // Reinitialize initializes the gateway with the existing config after it was shutdown
 func (gw *BackendGateway) Reinitialize() error {
-	if gw.State != BackendStateShuttered {
+	if gw.GetState() != BackendStateShuttered {
 		return errors.New("backend must be in BackendStateshuttered state to Reinitialize")
 	}
 	// clear the Initializers and Shutdowners
@@ -294,17 +464,17 @@ func (gw *BackendGateway) loadConfig(cfg BackendConfig) error {
 func (gw *BackendGateway) Initialize(cfg BackendConfig) error {
 	gw.Lock()
 	defer gw.Unlock()
-	if gw.State != BackendStateNew && gw.State != BackendStateShuttered {
+	if gw.GetState() != BackendStateNew && gw.GetState() != BackendStateShuttered {
 		return errors.New("can only Initialize in BackendStateNew or BackendStateShuttered state")
 	}
 	err := gw.loadConfig(cfg)
 	if err != nil {
-		gw.State = BackendStateError
+		gw.setState(BackendStateError)
 		return err
 	}
 	workersSize := gw.workersSize()
 	if workersSize < 1 {
-		gw.State = BackendStateError
+		gw.setState(BackendStateError)
 		return errors.New("must have at least 1 worker")
 	}
 	gw.processors = make([]Processor, 0)
@@ -312,28 +482,30 @@ func (gw *BackendGateway) Initialize(cfg BackendConfig) error {
 	for i := 0; i < workersSize; i++ {
 		p, err := gw.newStack(gw.gwConfig.SaveProcess)
 		if err != nil {
-			gw.State = BackendStateError
+			gw.setState(BackendStateError)
 			return err
 		}
 		gw.processors = append(gw.processors, p)
 
 		v, err := gw.newStack(gw.gwConfig.ValidateProcess)
 		if err != nil {
-			gw.State = BackendStateError
+			gw.setState(BackendStateError)
 			return err
 		}
 		gw.validators = append(gw.validators, v)
 	}
 	// initialize processors
 	if err := Svc.initialize(cfg); err != nil {
-		gw.State = BackendStateError
+		gw.setState(BackendStateError)
 		return err
 	}
 	if gw.conveyor == nil {
 		gw.conveyor = make(chan *workerMsg, workersSize)
 	}
+	// a fresh shutdown signal, the old one may have been closed by Shutdown
+	gw.shutdownSignal.Store(make(chan struct{}))
 	// ready to start
-	gw.State = BackendStateInitialized
+	gw.setState(BackendStateInitialized)
 	return nil
 }
 
@@ -341,13 +513,22 @@ func (gw *BackendGateway) Initialize(cfg BackendConfig) error {
 func (gw *BackendGateway) Start() error {
 	gw.Lock()
 	defer gw.Unlock()
-	if gw.State == BackendStateInitialized || gw.State == BackendStateShuttered {
+	if state := gw.GetState(); state == BackendStateInitialized || state == BackendStateShuttered {
 		// we start our workers
 		workersSize := gw.workersSize()
 		// make our slice of channels for stopping
 		gw.workStoppers = make([]chan bool, 0)
-		// set the wait group
-		gw.wg.Add(workersSize)
+		// The wait group belongs to this generation of workers only, and
+		// workersStopped reports when all of them are gone. Shutdown waits on that
+		// channel, so that it can give up after a grace period.
+		var wg sync.WaitGroup
+		wg.Add(workersSize)
+		stopped := make(chan struct{})
+		gw.workersStopped = stopped
+		go func() {
+			wg.Wait()
+			close(stopped)
+		}()
 
 		for i := 0; i < workersSize; i++ {
 			stop := make(chan bool)
@@ -365,14 +546,14 @@ func (gw *BackendGateway) Start() error {
 						break
 					}
 				}
-				gw.wg.Done()
+				wg.Done()
 			}(i, stop)
 			gw.workStoppers = append(gw.workStoppers, stop)
 		}
-		gw.State = BackendStateRunning
+		gw.setState(BackendStateRunning)
 		return nil
 	} else {
-		return fmt.Errorf("cannot start backend because it's in %s state", gw.State)
+		return fmt.Errorf("cannot start backend because it's in %s state", gw.GetState())
 	}
 }
 
@@ -469,9 +650,46 @@ func (gw *BackendGateway) workDispatcher(
 	}
 }
 
-// stopWorkers sends a signal to all workers to stop
+// stopWorkers signals all workers to stop. The caller must hold the mutex.
+//
+// It closes the stop channels rather than sending on them: a send only completes
+// once the worker is back in its select, so it blocks for as long as the worker
+// is inside a processor. Closing never blocks, the worker notices when it gets
+// there. The channels are forgotten afterwards, which makes a repeated call a
+// no-op.
 func (gw *BackendGateway) stopWorkers() {
 	for i := range gw.workStoppers {
-		gw.workStoppers[i] <- true
+		close(gw.workStoppers[i])
+	}
+	gw.workStoppers = nil
+}
+
+// shutdownGrace is how long Shutdown waits for the workers to finish what they
+// are doing. Once the longer of the two gateway timeouts has passed, every
+// caller of Process and ValidateRcpt has been answered with a timeout already,
+// so nobody is waiting for a result that a longer wait could still deliver.
+func (gw *BackendGateway) shutdownGrace() time.Duration {
+	grace := gw.saveTimeout()
+	if t := gw.validateRcptTimeout(); t > grace {
+		grace = t
+	}
+	return grace
+}
+
+// waitForWorkers waits until all workers of the last Start have returned, for at
+// most shutdownGrace. Returns false if a worker is still busy by then. The
+// caller must hold the mutex, and must have called stopWorkers first.
+func (gw *BackendGateway) waitForWorkers() bool {
+	if gw.workersStopped == nil {
+		// never started, there is nothing to wait for
+		return true
+	}
+	timer := time.NewTimer(gw.shutdownGrace())
+	defer timer.Stop()
+	select {
+	case <-gw.workersStopped:
+		return true
+	case <-timer.C:
+		return false
 	}
 }

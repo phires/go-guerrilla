@@ -119,7 +119,15 @@ func New(ac *AppConfig, b backends.Backend, l log.Logger) (Guerrilla, error) {
 }
 
 // Instantiate servers
+//
+// Holds g.guard for the whole body. g.servers is shared with the config reload
+// events (EventConfigServerNew calls this at runtime) and with Shutdown, and
+// every other accessor of the map takes the same lock. Keeping the lookup and
+// the insert in one critical section also stops two concurrent reloads from both
+// instantiating the same server. Callers must not hold g.guard.
 func (g *guerrilla) makeServers() error {
+	g.guard.Lock()
+	defer g.guard.Unlock()
 	g.mainlog().Debug("making servers")
 	var errs Errors
 	for _, sc := range g.Config.Servers {
@@ -288,7 +296,7 @@ func (g *guerrilla) subscribeEvents() {
 	// start a server that already exists in the config and has been enabled
 	events[EventConfigServerStart] = serverEvent(func(sc *ServerConfig) {
 		if server, err := g.findServer(sc.ListenInterface); err == nil {
-			if server.state == ServerStateStopped || server.state == ServerStateNew {
+			if state := server.getState(); state == ServerStateStopped || state == ServerStateNew {
 				g.mainlog().Infof("Starting server [%s]", server.listenInterface)
 				err := g.Start()
 				if err != nil {
@@ -301,7 +309,7 @@ func (g *guerrilla) subscribeEvents() {
 	// stop running a server
 	events[EventConfigServerStop] = serverEvent(func(sc *ServerConfig) {
 		if server, err := g.findServer(sc.ListenInterface); err == nil {
-			if server.state == ServerStateRunning {
+			if server.getState() == ServerStateRunning {
 				server.Shutdown()
 				g.mainlog().Infof("Server [%s] stopped.", sc.ListenInterface)
 			}
@@ -385,14 +393,20 @@ func (g *guerrilla) subscribeEvents() {
 		// init a new backend, Revert to old backend config if it fails
 		if newBackend, newErr := backends.New(appConfig.BackendConfig, logger); newErr != nil {
 			logger.WithError(newErr).Error("Error while loading the backend")
+			// Neither the new config nor the old one could be brought up. That is no
+			// reason to exit, as this used to: a reload must not end the daemon and
+			// every session in it. The backend stays down and mail is turned away
+			// with a 4xx, the senders keep it, until a config that works is loaded.
 			err = g.backend().Reinitialize()
 			if err != nil {
-				logger.WithError(err).Fatal("failed to revert to old backend config")
+				logger.WithError(err).Error("failed to revert to old backend config, " +
+					"the backend is not running until a working config is loaded")
 				return
 			}
 			err = g.backend().Start()
 			if err != nil {
-				logger.WithError(err).Fatal("failed to start backend with old config")
+				logger.WithError(err).Error("failed to start backend with old config, " +
+					"the backend is not running until a working config is loaded")
 				return
 			}
 			logger.Info("reverted to old backend config")
@@ -465,15 +479,20 @@ func (g *guerrilla) Start() error {
 			// not enabled
 			continue
 		}
-		if g.servers[ListenInterface].state != ServerStateNew &&
-			g.servers[ListenInterface].state != ServerStateStopped {
+		if state := g.servers[ListenInterface].getState(); state != ServerStateNew &&
+			state != ServerStateStopped {
 			continue
 		}
 		startWG.Add(1)
 		go func(s *server) {
 			g.mainlog().Infof("Starting: %s", s.listenInterface)
 			if err := s.Start(&startWG); err != nil {
+				// s.Start only returns an error when it could not listen, in which
+				// case it left startWG untouched on purpose. Hand the error over
+				// first, then release it: the other way around we'd be racing
+				// against close(errs) below and panic on a closed channel.
 				errs <- err
+				startWG.Done()
 			}
 		}(g.servers[ListenInterface])
 	}
@@ -497,7 +516,7 @@ func (g *guerrilla) Shutdown() {
 
 	// shut down the servers first
 	g.mapServers(func(s *server) {
-		if s.state == ServerStateRunning {
+		if s.getState() == ServerStateRunning {
 			s.Shutdown()
 			g.mainlog().Infof("shutdown completed for [%s]", s.listenInterface)
 		}

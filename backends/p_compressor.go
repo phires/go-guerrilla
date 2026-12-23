@@ -3,7 +3,6 @@ package backends
 import (
 	"bytes"
 	"compress/zlib"
-	"io"
 	"sync"
 
 	"github.com/phires/go-guerrilla/mail"
@@ -62,9 +61,15 @@ func (c *DataCompressor) set(b []byte, d *bytes.Buffer) {
 	c.Data = d
 }
 
-// String implements the Stringer interface.
-// Can only be called once!
-// This is because the compression buffer will be reset and compressor will be returned to the pool
+// String implements the Stringer interface: the extra headers followed by the
+// data, compressed with zlib.
+//
+// It leaves the data as it is and can be called any number of times. It used to
+// copy from the buffer with io.Copy, which drains a bytes.Buffer: the first call
+// returned the email, every call after it the headers alone - and since the
+// buffer is the envelope's own, every processor further down the line found the
+// email empty. The sql processor calls this once per recipient, so all but the
+// first recipient were stored an email without a body.
 func (c *DataCompressor) String() string {
 	if c.Data == nil {
 		return ""
@@ -77,11 +82,10 @@ func (c *DataCompressor) String() string {
 		c.Pool.Put(b)
 	}()
 
-	var r *bytes.Reader
 	w, _ := zlib.NewWriterLevel(b, zlib.BestSpeed)
-	r = bytes.NewReader(c.ExtraHeaders)
-	_, _ = io.Copy(w, r)
-	_, _ = io.Copy(w, c.Data)
+	_, _ = w.Write(c.ExtraHeaders)
+	// Bytes() is a view of what the buffer holds, reading it consumes nothing
+	_, _ = w.Write(c.Data.Bytes())
 	_ = w.Close()
 	return b.String()
 }

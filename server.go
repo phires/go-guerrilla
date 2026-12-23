@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +30,24 @@ const (
 	CommandLineMaxLength = 1024
 	// Number of allowed unrecognized commands before we terminate the connection
 	MaxUnrecognizedCommands = 5
+	// MaxErrors is the number of commands that a client may have refused - answered
+	// with a 4xx or 5xx reply - without delivering a message in between. The
+	// session is ended with a 421 when it gets there. A client that only produces
+	// errors is not here to deliver mail, but it holds one of the MaxClients
+	// connections for as long as we let it, and each of its errors goes to the log.
+	// The number is the default of Postfix's smtpd_hard_error_limit.
+	MaxErrors = 20
+	// MaxJunkCommands is the number of commands that do nothing for a mail
+	// transaction - HELO, EHLO, HELP, NOOP, RSET, VRFY - that a client may send
+	// without delivering a message in between. Each one after that counts as an
+	// error, see MaxErrors: a NOOP ahead of every timeout would otherwise keep a
+	// connection for good. The number is the default of Postfix's
+	// smtpd_junk_command_limit.
+	MaxJunkCommands = 100
 )
+
+// refuseWriteTimeout is how long telling a client that it was refused may take
+const refuseWriteTimeout = time.Second
 
 const (
 	// server has just been created
@@ -51,16 +68,62 @@ type server struct {
 	listenInterface string
 	clientPool      *Pool
 	//lint:ignore U1000 unused
-	wg             sync.WaitGroup // for waiting to shutdown
-	listener       net.Listener
+	wg sync.WaitGroup // for waiting to shutdown
+	// listener is written by the server's own goroutine and read by the daemon,
+	// listenerGuard guards access to it
+	listener      net.Listener
+	listenerGuard sync.Mutex
+	// listen opens the listener in Start, nil stands for net.Listen. The tests
+	// set it to get a listener of their own between the server and the network.
+	listen func(network, address string) (net.Listener, error)
+	// shutdownGuard serializes Shutdown calls, so that a second one can't wait for
+	// a closedListener signal that the first one already consumed
+	shutdownGuard  sync.Mutex
 	closedListener chan bool
 	hosts          allowedHosts // stores map[string]bool for faster lookup
-	state          int
+	// state stores one of the ServerState* constants. Read and written from
+	// multiple goroutines, so only touch it via setState / getState
+	state atomic.Int32
 	// If log changed after a config reload, newLogStore stores the value here until it's safe to change it
 	logStore     atomic.Value
 	mainlogStore atomic.Value
 	backendStore atomic.Value
 	envelopePool *mail.Pool
+}
+
+// acceptBackoff paces the retries of an Accept that fails: 5ms after the first
+// failure, twice as long after each further one, up to a second. The same
+// schedule that net/http uses.
+//
+// Accept fails without delay for as long as its cause lasts. The usual cause is
+// that the process is out of file descriptors, which lasts until a client goes
+// away. Retrying at once turns that into a busy loop that writes a log line per
+// round.
+type acceptBackoff struct {
+	delay time.Duration
+}
+
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
+// next returns how long to wait before the next attempt
+func (b *acceptBackoff) next() time.Duration {
+	if b.delay == 0 {
+		b.delay = acceptBackoffMin
+	} else {
+		b.delay *= 2
+	}
+	if b.delay > acceptBackoffMax {
+		b.delay = acceptBackoffMax
+	}
+	return b.delay
+}
+
+// reset starts the schedule over, to be called when an Accept has succeeded
+func (b *acceptBackoff) reset() {
+	b.delay = 0
 }
 
 type allowedHosts struct {
@@ -103,9 +166,9 @@ func newServer(sc *ServerConfig, b backends.Backend, mainlog log.Logger) (*serve
 		clientPool:      NewPool(sc.MaxClients),
 		closedListener:  make(chan bool, 1),
 		listenInterface: sc.ListenInterface,
-		state:           ServerStateNew,
 		envelopePool:    mail.NewPool(sc.MaxClients),
 	}
+	server.setState(ServerStateNew)
 	server.mainlogStore.Store(mainlog)
 	server.backendStore.Store(b)
 	if sc.LogFile == "" {
@@ -138,24 +201,38 @@ func (s *server) configureTLS() error {
 		}
 		tlsConfig := &tls.Config{
 			Certificates: []tls.Certificate{cert},
-			ClientAuth:   tls.VerifyClientCertIfGiven,
 			ServerName:   sConfig.Hostname,
 			MinVersion:   tls.VersionTLS10, // #nosec G402 -- we need to keep at least TLS1.0 for backward compatibility
+		}
+		// A name that we don't know is ignored, which leaves the server with other
+		// settings than the config asks for: a misspelled minimum version leaves it
+		// at TLS 1.0. Deprecated behaviour, kept so that existing configs keep
+		// working. An upcoming version will refuse the config instead.
+		unknown := func(option, name string) {
+			s.log().Warnf("DEPRECATED: server [%s] has the unknown name %q in tls.%s, it is ignored. "+
+				"An upcoming version will refuse to start with a name it does not know.",
+				sConfig.ListenInterface, name, option)
 		}
 		if len(sConfig.TLS.Protocols) > 0 {
 			if min, ok := TLSProtocols[sConfig.TLS.Protocols[0]]; ok {
 				tlsConfig.MinVersion = min
+			} else {
+				unknown("protocols", sConfig.TLS.Protocols[0])
 			}
 		}
 		if len(sConfig.TLS.Protocols) > 1 {
 			if max, ok := TLSProtocols[sConfig.TLS.Protocols[1]]; ok {
 				tlsConfig.MaxVersion = max
+			} else {
+				unknown("protocols", sConfig.TLS.Protocols[1])
 			}
 		}
 		if len(sConfig.TLS.Ciphers) > 0 {
 			for _, val := range sConfig.TLS.Ciphers {
 				if c, ok := TLSCiphers[val]; ok {
 					tlsConfig.CipherSuites = append(tlsConfig.CipherSuites, c)
+				} else {
+					unknown("ciphers", val)
 				}
 			}
 		}
@@ -163,31 +240,70 @@ func (s *server) configureTLS() error {
 			for _, val := range sConfig.TLS.Curves {
 				if c, ok := TLSCurves[val]; ok {
 					tlsConfig.CurvePreferences = append(tlsConfig.CurvePreferences, c)
+				} else {
+					unknown("curves", val)
 				}
 			}
 		}
-		if len(sConfig.TLS.RootCAs) > 0 {
-			caCert, err := os.ReadFile(sConfig.TLS.RootCAs)
-			if err != nil {
-				s.log().WithError(err).Errorf("failed opening TLSRootCAs file [%s]", sConfig.TLS.RootCAs)
-			} else {
-				caCertPool := x509.NewCertPool()
-				caCertPool.AppendCertsFromPEM(caCert)
-				tlsConfig.RootCAs = caCertPool
-			}
-
+		clientAuth, clientCAs, warning, err := sConfig.TLS.clientAuth()
+		if err != nil {
+			return fmt.Errorf("error in the TLS client authentication config: %s", err)
 		}
-		if len(sConfig.TLS.ClientAuthType) > 0 {
-			if ca, ok := TLSClientAuthTypes[sConfig.TLS.ClientAuthType]; ok {
-				tlsConfig.ClientAuth = ca
-			}
+		if warning != "" {
+			s.log().Warnf("server [%s]: %s", sConfig.ListenInterface, warning)
 		}
+		tlsConfig.ClientAuth = clientAuth
+		// ClientCAs is what a server verifies the certificates of its clients
+		// against. This used to be assigned to RootCAs, which is the client's side
+		// of it - what a client verifies a server with - and has no effect on a
+		// server: root_cas_file was ignored and client certificates were checked
+		// against the system's root CAs.
+		tlsConfig.ClientCAs = clientCAs
 		// Deprecated TLS 1.3
 		//tlsConfig.PreferServerCipherSuites = sConfig.TLS.PreferServerCipherSuites
 		tlsConfig.Rand = rand.Reader
 		s.tlsConfigStore.Store(tlsConfig)
 	}
 	return nil
+}
+
+// setState stores the server's state, goroutine safe.
+// Takes one of the ServerState* constants.
+func (s *server) setState(state int32) {
+	s.state.Store(state)
+}
+
+// getState loads the server's state, goroutine safe.
+// Returns one of the ServerState* constants.
+func (s *server) getState() int32 {
+	return s.state.Load()
+}
+
+// setListener stores the server's listener, goroutine safe
+func (s *server) setListener(l net.Listener) {
+	s.listenerGuard.Lock()
+	defer s.listenerGuard.Unlock()
+	s.listener = l
+}
+
+// getListener loads the server's listener, goroutine safe.
+// Returns nil if the server isn't listening.
+func (s *server) getListener() net.Listener {
+	s.listenerGuard.Lock()
+	defer s.listenerGuard.Unlock()
+	return s.listener
+}
+
+// takeListener returns the server's listener and clears the field, goroutine
+// safe. Returns nil if the listener was already taken, which is what makes
+// Shutdown idempotent: only the caller that got the listener waits for the
+// accept loop to report back.
+func (s *server) takeListener() net.Listener {
+	s.listenerGuard.Lock()
+	defer s.listenerGuard.Unlock()
+	l := s.listener
+	s.listener = nil
+	return l
 }
 
 // setBackend sets the backend to use for processing email envelopes
@@ -213,6 +329,32 @@ func (s *server) setTimeout(seconds int) {
 // goroutine safe config store
 func (s *server) setConfig(sc *ServerConfig) {
 	s.configStore.Store(*sc)
+	s.warnUnrestrictedProxy(sc)
+}
+
+// warnUnrestrictedProxy logs a deprecation warning when the server lets every
+// peer replace its own address: XCLIENT or the PROXY header is enabled, but the
+// list of peers that may use it is empty. That is only safe as long as nothing
+// but the proxy can reach the server, which is not something we can check from
+// in here.
+//
+// Deprecated behaviour: an empty list authorizing every peer is only kept so
+// that existing configs keep working. An upcoming version will turn it around
+// and treat an empty list as "no peer is authorized". When that happens, this
+// warning becomes the place to refuse the config instead.
+func (s *server) warnUnrestrictedProxy(sc *ServerConfig) {
+	warn := func(option, list, what string) {
+		s.log().Warnf("DEPRECATED: server [%s] has %s set without %s, so every peer that can connect may %s. "+
+			"An upcoming version will treat an empty %s as \"no peer is authorized\". "+
+			"List your proxies in %s now, or 0.0.0.0/0 and ::/0 to keep accepting every peer on purpose.",
+			sc.ListenInterface, option, list, what, list, list)
+	}
+	if sc.XClientOn && len(sc.XClientAuthorizedHosts) == 0 {
+		warn("xclient_on", "xclient_authorized_hosts", "replace its address and HELO with XCLIENT")
+	}
+	if sc.ProxyOn && len(sc.ProxyAuthorizedHosts) == 0 {
+		warn("proxyon", "proxy_authorized_hosts", "replace its address with a PROXY header")
+	}
 }
 
 // goroutine safe
@@ -242,71 +384,154 @@ func (s *server) setAllowedHosts(allowedHosts []string) {
 }
 
 // Begin accepting SMTP clients. Will block unless there is an error or server.Shutdown() is called
+//
+// startWG is released as soon as the server is listening, so that the caller can
+// carry on while Start keeps blocking in the accept loop.
+//
+// If the server cannot listen at all, Start returns the error *without* releasing
+// startWG. The caller has to release it itself, after it has taken care of the
+// error: otherwise whoever waits on startWG races ahead and may stop collecting
+// startup errors before this one was even reported.
 func (s *server) Start(startWG *sync.WaitGroup) error {
 	var clientID uint64 = 0
 
-	listener, err := net.Listen("tcp", s.listenInterface)
-	s.listener = listener
+	listen := s.listen
+	if listen == nil {
+		listen = net.Listen
+	}
+	listener, err := listen("tcp", s.listenInterface)
+	s.setListener(listener)
 	if err != nil {
-		startWG.Done() // don't wait for me
-		s.state = ServerStateStartError
+		s.setState(ServerStateStartError)
+		// deliberately not calling startWG.Done() here, see the doc comment
 		return fmt.Errorf("[%s] Cannot listen on port: %s ", s.listenInterface, err.Error())
 	}
 
 	s.log().Infof("Listening on TCP %s", s.listenInterface)
-	s.state = ServerStateRunning
+	s.setState(ServerStateRunning)
 	startWG.Done() // start successful, don't wait for me
 
+	var backoff acceptBackoff
+	// the connections that were refused since the last log line about them
+	var refused int
+	var refusedLogged time.Time
 	for {
 		s.log().Debugf("[%s] Waiting for a new client. Next Client ID: %d", s.listenInterface, clientID+1)
 		conn, err := listener.Accept()
 		clientID++
 		if err != nil {
-			if e, ok := err.(net.Error); ok && !e.Temporary() {
+			if errors.Is(err, net.ErrClosed) {
 				s.log().Infof("Server [%s] has stopped accepting new clients", s.listenInterface)
 				// the listener has been closed, wait for clients to exit
 				s.log().Infof("shutting down pool [%s]", s.listenInterface)
 				s.clientPool.ShutdownState()
 				s.clientPool.ShutdownWait()
-				s.state = ServerStateStopped
+				s.setState(ServerStateStopped)
 				s.closedListener <- true
 				return nil
 			}
-			s.mainlog().WithError(err).Info("Temporary error accepting client")
+			// Every other error is taken to be one that passes - out of file
+			// descriptors, a connection that was reset before we got to it - and
+			// Accept is tried again, but not at once: see acceptBackoff. The pause
+			// also keeps the log to a line a second at most while the error lasts.
+			// A shutdown closes the listener, which the next Accept reports.
+			delay := backoff.next()
+			s.mainlog().WithError(err).Warnf("[%s] Error accepting client, retrying in %s", s.listenInterface, delay)
+			time.Sleep(delay)
 			continue
 		}
-		go func(p Poolable, borrowErr error) {
-			c := p.(*client)
-			if borrowErr == nil {
-				s.handleClient(c)
-				s.envelopePool.Return(c.Envelope)
-				s.clientPool.Return(c)
-			} else {
-				s.log().WithError(borrowErr).Info("couldn't borrow a new client")
-				// we could not get a client, so close the connection.
-				_ = conn.Close()
-
+		backoff.reset()
+		// Never wait for a client here. This loop is the only thing that takes
+		// connections off the listener: while it waits, nobody gets a greeting or a
+		// refusal, and the clients that hold on to the pool decide for how long. A
+		// connection that there is no room for is told so and closed.
+		p, borrowErr := s.clientPool.TryBorrow(conn, clientID, s.log(), s.envelopePool)
+		c, ok := p.(*client)
+		if borrowErr == nil && !ok {
+			borrowErr = fmt.Errorf("pool returned a %T, not a *client", p)
+			s.clientPool.Return(p)
+		}
+		if borrowErr != nil {
+			s.refuseClient(conn, borrowErr)
+			// a log line a second at most, however many are turned away
+			refused++
+			if now := time.Now(); now.Sub(refusedLogged) >= time.Second {
+				s.log().WithError(borrowErr).Infof("[%s] couldn't borrow a new client, refused %d connection(s)", s.listenInterface, refused)
+				refused, refusedLogged = 0, now
 			}
-			// intentionally placed Borrow in args so that it's called in the
-			// same main goroutine.
-		}(s.clientPool.Borrow(conn, clientID, s.log(), s.envelopePool))
-
+			continue
+		}
+		go s.serveClient(c)
 	}
 }
 
+// serveClient runs the session of c and gives the client back to the pool when
+// it is over.
+//
+// A panic in the session is recovered here. Nothing did that before, so a bug
+// anywhere between the first byte from a client and the reply of a processor did
+// not end one connection, it ended the process and with it every other session.
+// The connection is closed by handleClient on its way out. The client goes back
+// to the pool, it is set up again from scratch before it is used; the envelope
+// does not, whatever state the session left it in.
+func (s *server) serveClient(c *client) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log().Errorf("[%s] recovered from a panic in the session of client id %d: %v\n%s",
+				s.listenInterface, c.ID, r, debug.Stack())
+			// a new one in its place keeps the pool's count right
+			c.Envelope = mail.NewEnvelope("", c.ID)
+		}
+		s.envelopePool.Return(c.Envelope)
+		s.clientPool.Return(c)
+	}()
+	s.handleClient(c)
+}
+
+// refuseClient closes a connection that no client could be borrowed for. If
+// that is because all of them are busy, the connection is told so first: a 421
+// in place of the greeting has the sender try again later.
+func (s *server) refuseClient(conn net.Conn, reason error) {
+	if errors.Is(reason, ErrPoolFull) {
+		// On a server that does TLS from the first byte there is nothing that we
+		// could say in plain text, the connection is just closed.
+		if sc, ok := s.configStore.Load().(ServerConfig); ok && !sc.TLS.AlwaysOn {
+			// A handful of bytes into the send buffer of a new connection: this does
+			// not wait for the client. The deadline is for the case that it does.
+			_ = conn.SetWriteDeadline(time.Now().Add(refuseWriteTimeout))
+			_, _ = conn.Write([]byte(response.Canned.ErrorTooManyConnections.String() + "\r\n"))
+		}
+	}
+	_ = conn.Close()
+}
+
+// Shutdown stops the server from accepting new clients and waits for the active
+// ones to finish. Safe to call more than once, and safe to call on a server that
+// was never started - EventConfigServerRemove does exactly that.
 func (s *server) Shutdown() {
-	if s.listener != nil {
+	s.shutdownGuard.Lock()
+	defer s.shutdownGuard.Unlock()
+	if l := s.takeListener(); l != nil {
+		// Signal the pool before closing the listener: the accept loop may be
+		// waiting in Borrow for a free client slot, and it would never get back to
+		// Accept to notice that the listener is gone. ShutdownState releases it.
+		s.clientPool.ShutdownState()
 		// This will cause Start function to return, by causing an error on listener.Accept
-		_ = s.listener.Close()
+		_ = l.Close()
 		// wait for the listener to listener.Accept
 		<-s.closedListener
 		// At this point Start will exit and close down the pool
-	} else {
-		s.clientPool.ShutdownState()
-		// listener already closed, wait for clients to exit
-		s.clientPool.ShutdownWait()
-		s.state = ServerStateStopped
+		return
 	}
+	// No listener: the server either never started, or it has already been shut
+	// down and the accept loop has run the pool down for us.
+	if s.getState() == ServerStateStopped {
+		return
+	}
+	s.clientPool.ShutdownState()
+	// listener already closed, wait for clients to exit
+	s.clientPool.ShutdownWait()
+	s.setState(ServerStateStopped)
 }
 
 func (s *server) GetActiveClientsCount() int {
@@ -341,6 +566,27 @@ func (s *server) allowsIp(ip net.IP) bool {
 	return s.allowsHost("[" + ipStr + "]")
 }
 
+// rcptErrorResponse picks the reply for a recipient that the backend did not
+// accept.
+//
+// Not every error says something about the recipient. When the backend is not
+// available, too busy, timed out or failed, we simply don't know - and must not
+// answer "550 User unknown", which makes the sender bounce the mail and possibly
+// strike a perfectly good address off its list. Those get a transient reply, the
+// sender tries again. Everything else refuses the recipient for good, as before.
+func rcptErrorResponse(err backends.RcptError) *response.Response {
+	switch {
+	case errors.Is(err, backends.StorageNotAvailable),
+		errors.Is(err, backends.StorageTooBusy),
+		errors.Is(err, backends.StorageTimeout),
+		errors.Is(err, backends.StorageError):
+		return response.Canned.ErrorRcptCmd
+	case errors.Is(err, backends.QuotaExceeded):
+		return response.Canned.ErrorMailboxFull
+	}
+	return response.Canned.FailRcptCmd
+}
+
 // parseIPOrPrefix parses a single IP address or a CIDR network into a prefix.
 func parseIPOrPrefix(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
@@ -353,11 +599,16 @@ func parseIPOrPrefix(s string) (netip.Prefix, error) {
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
-// xclientPeerAuthorized reports whether peer, an IP address, may use the XCLIENT
-// command. An empty authorized list allows every peer; otherwise the peer must be
-// covered by one of the listed addresses or networks. Entries that do not parse
-// (Validate rejects them at config load) never match.
-func xclientPeerAuthorized(authorized []string, peer string) bool {
+// peerAuthorized reports whether peer, an IP address, is covered by authorized,
+// the list of peers that may use XCLIENT or send a PROXY header. An empty list
+// allows every peer; otherwise the peer must be covered by one of the listed
+// addresses or networks. Entries that do not parse (Validate rejects them at
+// config load) never match.
+//
+// Deprecated behaviour: the empty list allowing every peer is kept for
+// compatibility and will be turned around in an upcoming version, see
+// warnUnrestrictedProxy. To allow every peer on purpose, list 0.0.0.0/0 and ::/0.
+func peerAuthorized(authorized []string, peer string) bool {
 	if len(authorized) == 0 {
 		return true
 	}
@@ -475,7 +726,23 @@ func (s *server) isShuttingDown() bool {
 func (s *server) handleClient(client *client) {
 	defer client.closeConn()
 	sc := s.configStore.Load().(ServerConfig)
+	// Nothing below here may touch the network without a deadline. With
+	// tls.always_on the handshake is the very first operation, with proxyon it's
+	// the PROXY header read, and both used to run before the first flushResponse
+	// ever set one - a silent client parked a goroutine and a pool slot for good.
+	if err := client.setTimeout(s.timeout.Load().(time.Duration)); err != nil {
+		s.log().WithError(err).Warnf("[%s] could not set a deadline on the connection", client.RemoteIP)
+		return
+	}
 	s.log().Infof("Handle client [%s], id: %d", client.RemoteIP, client.ID)
+
+	// peerIP is the address at the other end of the socket. client.RemoteIP starts
+	// out as the same address, but gets replaced by what a PROXY header or XCLIENT
+	// says, and what those say must not decide who is allowed to say it.
+	peerIP := client.RemoteIP
+	// xclientPeer is the address that XCLIENT is authorized against: the socket's
+	// peer, or the address from a PROXY header that came from an authorized proxy.
+	xclientPeer := peerIP
 
 	// Initial greeting
 	greeting := fmt.Sprintf("220 %s SMTP Guerrilla(%s) #%d (%d) %s",
@@ -522,6 +789,13 @@ func (s *server) handleClient(client *client) {
 			}
 
 		case ClientProxy:
+			// The header replaces the client's address with whatever the peer claims,
+			// so only read it from the proxies we were told about.
+			if !peerAuthorized(sc.ProxyAuthorizedHosts, peerIP) {
+				s.log().Warnf("Connection from %s refused, the peer is not in proxy_authorized_hosts, client id %d", peerIP, client.ID)
+				client.kill()
+				return
+			}
 			// Worst case v1 header length is 107 bytes per https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt#:~:text=The%20maximum%20line%20lengths%20the%20receiver%20must%20support%20including%20the%20CRLF%20are
 			client.bufin.setLimit(107)
 			input, err := s.readSlice(client, '\n')
@@ -548,7 +822,8 @@ func (s *server) handleClient(client *client) {
 				params := bytes.Split(input, []byte{' '})
 				params = params[1:] // Remove "PROXY" prefix
 				if len(params) < 1 {
-					s.log().Fatal("logic error: because we check for \"PROXY \", including the trailing space, we should see at least one param")
+					// not Fatal: a connection handler has no business ending the process
+					s.log().Error("logic error: because we check for \"PROXY \", including the trailing space, we should see at least one param")
 					client.kill()
 					return
 				}
@@ -593,6 +868,14 @@ func (s *server) handleClient(client *client) {
 					s.log().Errorf("PROXY header specified unknown protocol %s", proto)
 					client.kill()
 					return
+				}
+				if len(sc.ProxyAuthorizedHosts) > 0 {
+					// The header came from a proxy we were told to trust, so the address in
+					// it is the one XCLIENT gets authorized against. Without that list the
+					// address is just a claim, and XCLIENT stays tied to the socket's peer:
+					// otherwise "PROXY TCP4 <an authorized host>" would be all it takes to
+					// get around xclient_authorized_hosts.
+					xclientPeer = client.RemoteIP
 				}
 				client.state = ClientGreeting
 			} else if cmdPROXY2.match(input) {
@@ -642,6 +925,7 @@ func (s *server) handleClient(client *client) {
 			cmd := bytes.ToUpper(input[:cmdLen])
 			switch {
 			case cmdHELO.match(cmd):
+				client.countJunk()
 				if h, err := client.parser.Helo(input[4:]); err == nil {
 					client.Helo = h
 				} else {
@@ -653,6 +937,7 @@ func (s *server) handleClient(client *client) {
 				client.sendResponse(helo)
 
 			case cmdEHLO.match(cmd):
+				client.countJunk()
 				if h, _, err := client.parser.Ehlo(input[4:]); err == nil {
 					client.Helo = h
 				} else {
@@ -671,6 +956,7 @@ func (s *server) handleClient(client *client) {
 					help)
 
 			case cmdHELP.match(cmd):
+				client.countJunk()
 				quote := response.GetQuote()
 				client.sendResponse("214-OK\r\n", quote)
 
@@ -680,8 +966,8 @@ func (s *server) handleClient(client *client) {
 				// it sends becomes the Received header, the log entry and the SPF input, so
 				// like the PROXY header it is only honoured from an authorized peer, once per
 				// session, outside a mail transaction, and only when every attribute parses.
-				if !xclientPeerAuthorized(sc.XClientAuthorizedHosts, client.RemoteIP) {
-					s.log().Warnf("XCLIENT from unauthorized peer %s, client id %d", client.RemoteIP, client.ID)
+				if !peerAuthorized(sc.XClientAuthorizedHosts, xclientPeer) {
+					s.log().Warnf("XCLIENT from unauthorized peer %s, client id %d", xclientPeer, client.ID)
 					client.sendResponse(r.FailXClientNotAuthorized)
 					break
 				}
@@ -721,13 +1007,16 @@ func (s *server) handleClient(client *client) {
 					s.log().WithError(err).Error("MAIL parse error", "["+string(input[10:])+"]")
 					client.sendResponse(err)
 					break
-				} else if client.parser.NullPath {
-					// bounce has empty from address
-					client.MailFrom = mail.Address{}
 				}
 				client.sendResponse(r.SuccessMailCmd)
 
 			case cmdRCPT.match(cmd):
+				// RFC 5321 3.3: "If a RCPT command appears without a previous MAIL
+				// command, the server MUST return a 503"
+				if !client.isInTransaction() {
+					client.sendResponse(r.FailNoSenderRcptCmd)
+					break
+				}
 				if len(client.RcptTo) > rfc5321.LimitRecipients {
 					client.sendResponse(r.ErrorTooManyRecipients)
 					break
@@ -742,24 +1031,36 @@ func (s *server) handleClient(client *client) {
 				if (to.IP != nil && !s.allowsIp(to.IP)) || (to.IP == nil && !s.allowsHost(to.Host)) {
 					client.sendResponse(r.ErrorRelayDenied, " ", to.Host)
 				} else {
+					// the transaction as it is without this recipient
+					state := client.sessionState()
 					client.PushRcpt(to)
 					rcptError := s.backend().ValidateRcpt(client.Envelope)
-					if rcptError != nil {
+					if client.envelopeBusy() {
+						// The validation timed out and a worker is still looking at the
+						// envelope. Don't take the recipient back out from under it, and
+						// don't wait for it: carry on with a copy of the transaction.
+						client.detachEnvelope(state)
+					} else if rcptError != nil {
 						client.PopRcpt()
-						client.sendResponse(r.FailRcptCmd, " ", rcptError.Error())
+					}
+					if rcptError != nil {
+						client.sendResponse(rcptErrorResponse(rcptError), " ", rcptError.Error())
 					} else {
 						client.sendResponse(r.SuccessRcptCmd)
 					}
 				}
 
 			case cmdRSET.match(cmd):
+				client.countJunk()
 				client.resetTransaction()
 				client.sendResponse(r.SuccessResetCmd)
 
 			case cmdVRFY.match(cmd):
+				client.countJunk()
 				client.sendResponse(r.SuccessVerifyCmd)
 
 			case cmdNOOP.match(cmd):
+				client.countJunk()
 				client.sendResponse(r.SuccessNoopCmd)
 
 			case cmdQUIT.match(cmd):
@@ -769,6 +1070,23 @@ func (s *server) handleClient(client *client) {
 			case cmdDATA.match(cmd):
 				if len(client.RcptTo) == 0 {
 					client.sendResponse(r.FailNoRecipientsDataCmd)
+					break
+				}
+				// RCPT insists on a sender, so recipients without one should not exist.
+				// If they ever do, don't take a message for them.
+				if !client.isInTransaction() {
+					client.sendResponse(r.FailNoSenderDataCmd)
+					break
+				}
+				// DATA has to be the last command of a pipelined group (RFC 2920 3.1):
+				// the client must wait for our 354 before it sends the mail data. Input
+				// that is here already was not sent by a client that follows the
+				// protocol. It is what commands look like that were smuggled in through
+				// the body of another message, so don't guess what it's meant to be.
+				if client.bufin.Buffered() > 0 {
+					s.log().Warnf("[%s] input after the DATA command before it was answered, client id %d", client.RemoteIP, client.ID)
+					client.sendResponse(r.FailUnauthPipelining)
+					client.kill()
 					break
 				}
 				client.sendResponse(r.SuccessDataCmd)
@@ -794,16 +1112,20 @@ func (s *server) handleClient(client *client) {
 			// if the client goes a little over. Anything above will err
 			client.bufin.setLimit(sc.MaxSize + 1024000) // This a hard limit.
 
-			n, err := client.Data.ReadFrom(client.smtpReader.DotReader())
+			n, err := client.Data.ReadFrom(newDataReader(client.bufin.Reader))
 			if n > sc.MaxSize {
-				err = fmt.Errorf("maximum DATA size exceeded (%d)", sc.MaxSize)
+				err = ErrMessageSizeExceeded
 			}
 			if err != nil {
 				if err == ErrLineLimitExceeded {
 					client.sendResponse(r.FailReadLimitExceededDataCmd, " ", ErrLineLimitExceeded.Error())
 					client.kill()
 				} else if err == ErrMessageSizeExceeded {
-					client.sendResponse(r.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error())
+					// A permanent failure: the message will be just as big the next time.
+					// This used to fall through to the 451 below, which made the sender
+					// upload the whole message again on every retry.
+					client.sendResponse(r.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error(),
+						fmt.Sprintf(" (%d)", sc.MaxSize))
 					client.kill()
 				} else {
 					client.sendResponse(r.FailReadErrorDataCmd, " ", err.Error())
@@ -814,16 +1136,29 @@ func (s *server) handleClient(client *client) {
 				break
 			}
 
+			// what belongs to the connection, the transaction ends here either way
+			state := client.sessionState()
+			state.mailFrom, state.rcptTo = mail.Address{}, nil
 			res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
 			if res.Code() < 300 {
 				client.messagesSent++
+				// a client that delivers mail starts over with a clean record
+				client.failures = 0
+				client.junk = 0
 			}
 			client.sendResponse(res)
 			client.state = ClientCmd
 			if s.isShuttingDown() {
 				client.state = ClientShutdown
 			}
-			client.resetTransaction()
+			if client.envelopeBusy() {
+				// The backend timed out and a worker is still saving the message.
+				// Waiting for it here would keep the reply from the client, and the
+				// session busy for as long as the worker takes.
+				client.detachEnvelope(state)
+			} else {
+				client.resetTransaction()
+			}
 
 		case ClientStartTLS:
 			if !client.TLS && sc.TLS.StartTLSOn {
@@ -849,6 +1184,14 @@ func (s *server) handleClient(client *client) {
 		if client.bufErr != nil {
 			s.log().WithError(client.bufErr).Debug("client could not buffer a response")
 			return
+		}
+		// A reply that is waiting to be written is the reply to what the client
+		// just did. If it adds up to more failures than a session gets, the reply
+		// is followed by a 421 and the session ends, see MaxErrors.
+		if client.bufout.Buffered() > 0 && client.isAlive() && client.countReply() {
+			s.log().Warnf("[%s] too many errors, closing the connection, client id %d", client.RemoteIP, client.ID)
+			client.appendResponse(r.ErrorTooManyErrors)
+			client.kill()
 		}
 		// flush the response buffer
 		if client.bufout.Buffered() > 0 {

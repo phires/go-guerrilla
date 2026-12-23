@@ -699,15 +699,19 @@ func TestSkipAllowsHost(t *testing.T) {
 	if _, err := fmt.Fprint(conn, "HELO test\r\n"); err != nil {
 		t.Error(err)
 	}
+	// RCPT is only accepted inside a transaction
+	if _, err := fmt.Fprint(conn, "MAIL FROM:<test@example.com>\r\n"); err != nil {
+		t.Error(err)
+	}
 	if _, err := fmt.Fprint(conn, "RCPT TO:<test@funkyhost.com>\r\n"); err != nil {
 		t.Error(err)
 	}
 
-	if _, err := in.ReadString('\n'); err != nil {
-		t.Error(err)
-	}
-	if _, err := in.ReadString('\n'); err != nil {
-		t.Error(err)
+	// the greeting, then the replies to HELO and MAIL
+	for i := 0; i < 3; i++ {
+		if _, err := in.ReadString('\n'); err != nil {
+			t.Error(err)
+		}
 	}
 	str, _ := in.ReadString('\n')
 	if strings.Index(str, "250") != 0 {

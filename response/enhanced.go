@@ -2,6 +2,7 @@ package response
 
 import (
 	"fmt"
+	"reflect"
 )
 
 const (
@@ -124,6 +125,8 @@ type Responses struct {
 	FailLineTooLong              *Response
 	FailNestedMailCmd            *Response
 	FailNoSenderDataCmd          *Response
+	FailNoSenderRcptCmd          *Response
+	FailUnauthPipelining         *Response
 	FailNoRecipientsDataCmd      *Response
 	FailUnrecognizedCmd          *Response
 	FailMaxUnrecognizedCmd       *Response
@@ -144,9 +147,13 @@ type Responses struct {
 	FailXClientInTransaction     *Response
 
 	// The 400's
-	ErrorTooManyRecipients *Response
-	ErrorRelayDenied       *Response
-	ErrorShutdown          *Response
+	ErrorTooManyRecipients  *Response
+	ErrorRelayDenied        *Response
+	ErrorShutdown           *Response
+	ErrorRcptCmd            *Response
+	ErrorMailboxFull        *Response
+	ErrorTooManyConnections *Response
+	ErrorTooManyErrors      *Response
 
 	// The 200's
 	SuccessMailCmd       *Response
@@ -252,6 +259,20 @@ func init() {
 		Comment:      "Error: No sender",
 	}
 
+	Canned.FailNoSenderRcptCmd = &Response{
+		EnhancedCode: InvalidCommand,
+		BasicCode:    503,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: need MAIL command",
+	}
+
+	Canned.FailUnauthPipelining = &Response{
+		EnhancedCode: OtherOrUndefinedProtocolStatus,
+		BasicCode:    554,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: SMTP protocol synchronization",
+	}
+
 	Canned.FailNoRecipientsDataCmd = &Response{
 		EnhancedCode: InvalidCommand,
 		BasicCode:    503,
@@ -292,6 +313,21 @@ func init() {
 		Comment:      "Server is shutting down. Please try again later. Sayonara!",
 	}
 
+	// the greeting of a connection that there is no room for
+	Canned.ErrorTooManyConnections = &Response{
+		EnhancedCode: SystemNotAcceptingNetworkMessages,
+		BasicCode:    421,
+		Class:        ClassTransientFailure,
+		Comment:      "Too many connections, please try again later",
+	}
+
+	Canned.ErrorTooManyErrors = &Response{
+		EnhancedCode: OtherOrUndefinedSecurityStatus,
+		BasicCode:    421,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: too many errors",
+	}
+
 	Canned.FailSyntaxError = &Response{
 		EnhancedCode: SyntaxError,
 		BasicCode:    550,
@@ -307,7 +343,7 @@ func init() {
 	}
 
 	Canned.FailMessageSizeExceeded = &Response{
-		EnhancedCode: OtherOrUndefinedNetworkOrRoutingStatus,
+		EnhancedCode: MessageTooBigForSystem,
 		BasicCode:    552,
 		Class:        ClassPermanentFailure,
 		Comment:      "Error:",
@@ -348,17 +384,26 @@ func init() {
 		Comment:      "Domain cannot exceed 255 characters",
 	}
 
+	// The backend is not running while it gets reconfigured or shut down. That is
+	// our trouble, not the message's: a transient code, the sender is to try again.
+	// A permanent one makes it bounce the mail that happens to arrive during a
+	// config reload.
 	Canned.FailBackendNotRunning = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Transaction failed - backend not running",
 	}
 
+	// What a processor's error becomes when the processor didn't choose a reply of
+	// its own: the storage is down, a query failed, a processor panicked. Transient,
+	// for the same reason as above - the sender's queue is the one place where the
+	// mail is safe until we can take it. A processor that wants to refuse a message
+	// for good says so with a result of its own.
 	Canned.FailBackendTransaction = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Error:",
 	}
 
@@ -369,11 +414,32 @@ func init() {
 		Comment:      "OK: queued as",
 	}
 
+	// A timeout is not the message's fault, and the backend may well be saving it
+	// while we answer: a transient code, so that the sender tries again instead
+	// of bouncing a message that might arrive after all.
 	Canned.FailBackendTimeout = &Response{
-		EnhancedCode: OtherOrUndefinedProtocolStatus,
-		BasicCode:    554,
-		Class:        ClassPermanentFailure,
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
 		Comment:      "Error: transaction timeout",
+	}
+
+	// A recipient that could not be validated because the backend had trouble
+	// doing so. Not to be mixed up with FailRcptCmd: nothing is known about the
+	// recipient, in particular not that it doesn't exist.
+	Canned.ErrorRcptCmd = &Response{
+		EnhancedCode: OtherOrUndefinedMailSystemStatus,
+		BasicCode:    451,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: could not validate the recipient:",
+	}
+
+	// RFC 3463 has a full mailbox as a "persistent transient" error
+	Canned.ErrorMailboxFull = &Response{
+		EnhancedCode: MailboxFull,
+		BasicCode:    452,
+		Class:        ClassTransientFailure,
+		Comment:      "Error: mailbox full:",
 	}
 
 	Canned.FailRcptCmd = &Response{
@@ -383,6 +449,22 @@ func init() {
 		Comment:      "User unknown in local recipient table",
 	}
 
+	// Render every canned response now. They are shared by all connections, so
+	// String() has to stay a pure read to be safe to call from all of them.
+	Canned.prerender()
+}
+
+// prerender renders the text of each response in r and stores it, so that
+// String() never has to write to a response that is shared between goroutines.
+// It walks the struct, so a response that gets added to Responses is covered
+// without having to be listed here.
+func (r *Responses) prerender() {
+	v := reflect.ValueOf(r).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		if resp, ok := v.Field(i).Interface().(*Response); ok && resp != nil {
+			resp.cached = resp.render()
+		}
+	}
 }
 
 // DefaultMap contains defined default codes (RfC 3463)
@@ -466,14 +548,21 @@ func (e EnhancedStatusCode) String() string {
 	return fmt.Sprintf("%d%s", e.Class, e.SubjectDetailCode)
 }
 
-// String returns a custom Response as a string
+// String returns the Response as a string, ready to be sent to the client.
+//
+// String never writes to the receiver, it's safe to call on a Response that is
+// shared between goroutines. The Canned responses were rendered once in init()
+// and are only read here; a Response built elsewhere is rendered on each call.
 func (r *Response) String() string {
-
 	if r.cached != "" {
 		return r.cached
 	}
+	return r.render()
+}
+
+// render builds the text of the response from its fields
+func (r *Response) render() string {
 	if r.EnhancedCode == "" {
-		r.cached = r.Comment
 		return r.Comment
 	}
 
@@ -496,8 +585,7 @@ func (r *Response) String() string {
 	if r.BasicCode == 0 {
 		basicCode = getBasicStatusCode(e)
 	}
-	r.cached = fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
-	return r.cached
+	return fmt.Sprintf("%d %s %s", basicCode, e.String(), comment)
 }
 
 // getBasicStatusCode gets the basic status code from codeMap, or fallback code if not mapped

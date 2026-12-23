@@ -962,6 +962,10 @@ func TestAllowedHostsEvent(t *testing.T) {
 			if strings.Index(result, expect) != 0 {
 				t.Error("Expected", expect, "but got", result)
 			} else {
+				// RCPT is only accepted inside a transaction
+				if _, err = test.Command(conn, buffin, "MAIL FROM:<test@example.com>"); err != nil {
+					t.Error(err)
+				}
 				if result, err = test.Command(conn, buffin, "RCPT TO:<test@grr.la>"); err == nil {
 					expect := "454 4.1.1 Error: Relay access denied: grr.la"
 					if strings.Index(result, expect) != 0 {
@@ -1001,6 +1005,10 @@ func TestAllowedHostsEvent(t *testing.T) {
 			if strings.Index(result, expect) != 0 {
 				t.Error("Expected", expect, "but got", result)
 			} else {
+				// RCPT is only accepted inside a transaction
+				if _, err = test.Command(conn, buffin, "MAIL FROM:<test@example.com>"); err != nil {
+					t.Error(err)
+				}
 				if result, err = test.Command(conn, buffin, "RCPT TO:<test@grr.la>"); err == nil {
 					expect := "250 2.1.5 OK"
 					if strings.Index(result, expect) != 0 {

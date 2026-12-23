@@ -3,17 +3,16 @@ package backends
 import (
 	"bytes"
 	"compress/zlib"
-	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/phires/go-guerrilla/mail"
+	"github.com/phires/go-guerrilla/response"
 )
 
 // ----------------------------------------------------------------------------------
@@ -135,11 +134,13 @@ func (c *compressedData) String() string {
 		c.pool.Put(b)
 	}()
 
-	var r *bytes.Reader
 	w, _ := zlib.NewWriterLevel(b, zlib.BestSpeed)
-	r = bytes.NewReader(c.extraHeaders)
-	_, _ = io.Copy(w, r)
-	_, _ = io.Copy(w, c.data)
+	_, _ = w.Write(c.extraHeaders)
+	// Bytes() is a view of what the buffer holds, reading it consumes nothing.
+	// Copying from the buffer with io.Copy drained it: once redis had been handed
+	// the data, there was only the headers left to store in SQL when the write
+	// to redis failed - the very case that the SQL copy is there for.
+	_, _ = w.Write(c.data.Bytes())
 	_ = w.Close()
 	return b.String()
 }
@@ -151,12 +152,16 @@ func (c *compressedData) clear() {
 }
 
 // prepares the sql query with the number of rows that can be batched with it
-func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) *sql.Stmt {
+//
+// It returns the error of db.Prepare. This used to be logged with Fatalf, which
+// exits: a database that restarted, or could not be reached for a moment, ended
+// the whole daemon and every session in it.
+func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) (*sql.Stmt, error) {
 	if rows == 0 {
 		panic("rows argument cannot be 0")
 	}
 	if g.cache[rows-1] != nil {
-		return g.cache[rows-1]
+		return g.cache[rows-1], nil
 	}
 	sqlstr := fmt.Sprintf("INSERT INTO %s (`date`, `to`, `from`, `subject`, `body`, `charset`, `mail`, `spam_score`, `hash`, `content_type`, `recipient`, `has_attach`, `ip_addr`, `return_path`, `is_tls`) VALUES ", g.config.Table) // #nosec G201 -- SQL injection safe
 	values := "(NOW(), ?, ?, ?, ? , 'UTF-8' , ?, 0, ?, '', ?, 0, ?, ?, ?)"
@@ -170,11 +175,11 @@ func (g *GuerrillaDBAndRedisBackend) prepareInsertQuery(rows int, db *sql.DB) *s
 	}
 	stmt, sqlErr := db.Prepare(sqlstr)
 	if sqlErr != nil {
-		Log().WithError(sqlErr).Fatalf("failed while db.Prepare(INSERT...)")
+		return nil, sqlErr
 	}
 	// cache it
 	g.cache[rows-1] = stmt
-	return stmt
+	return stmt, nil
 }
 
 func (g *GuerrillaDBAndRedisBackend) doQuery(c int, db *sql.DB, insertStmt *sql.Stmt, vals *[]interface{}) error {
@@ -194,7 +199,11 @@ func (g *GuerrillaDBAndRedisBackend) doQuery(c int, db *sql.DB, insertStmt *sql.
 		}
 	}()
 	// prepare the query used to insert when rows reaches batchMax
-	insertStmt = g.prepareInsertQuery(c, db)
+	insertStmt, execErr = g.prepareInsertQuery(c, db)
+	if execErr != nil {
+		Log().WithError(execErr).Error("failed while db.Prepare(INSERT...)")
+		return execErr
+	}
 	_, execErr = insertStmt.Exec(*vals...)
 	//if rand.Intn(2) == 1 {
 	//	return errors.New("uggabooka")
@@ -232,8 +241,12 @@ func (g *GuerrillaDBAndRedisBackend) insertQueryBatcher(
 		timeo = time.Duration(g.config.BatchTimeout)
 	}
 	t := time.NewTimer(timeo)
-	// prepare the query used to insert when rows reaches batchMax
-	insertStmt := g.prepareInsertQuery(GuerrillaDBAndRedisBatchMax, db)
+	// Prepare the query used to insert when rows reaches batchMax ahead of time.
+	// If that doesn't work now, it is tried again when there is a batch to insert.
+	insertStmt, prepareErr := g.prepareInsertQuery(GuerrillaDBAndRedisBatchMax, db)
+	if prepareErr != nil {
+		Log().WithError(prepareErr).Error("failed while db.Prepare(INSERT...), will try again with the first batch")
+	}
 	// inserts executes a batched insert query, clears the vals and resets the count
 	inserter := func(c int) {
 		if c > 0 {
@@ -335,7 +348,28 @@ func (c *redisClient) redisConnection(redisInterface string) (err error) {
 	return nil
 }
 
+// disconnect closes the connection and forgets it, so that the next call to
+// redisConnection dials a new one. To be called whenever a command failed: the
+// connection may be dead for good (redis restarted, a failover, a network fault),
+// and holding on to it would fail every message until the daemon is restarted.
+func (c *redisClient) disconnect() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = nil
+	c.isConnected = false
+}
+
 type feedChan chan []interface{}
+
+// nextFeeder picks which of the n query batchers gets the next row, taking them
+// in turn. ok is false when there is no batcher to give the row to.
+func nextFeeder(counter *atomic.Uint64, n int) (index int, ok bool) {
+	if n <= 0 {
+		return 0, false
+	}
+	return int((counter.Add(1) - 1) % uint64(n)), true
+}
 
 // GuerrillaDbRedis is a specialized processor for Guerrilla mail. It is here as an example.
 // It's an example of a 'monolithic' processor.
@@ -407,6 +441,8 @@ func GuerrillaDbRedis() Decorator {
 	}))
 
 	var vals []interface{}
+	// counts the rows handed to the query batchers, to take the batchers in turn
+	var feederCounter atomic.Uint64
 	data := newCompressedData()
 
 	return func(p Processor) Processor {
@@ -459,6 +495,10 @@ func GuerrillaDbRedis() Decorator {
 					if doErr == nil {
 						body = "redis" // the backend system will know to look in redis for the message data
 						data.clear()   // blank
+					} else {
+						Log().WithError(doErr).Warn("Error while SETEX to redis")
+						// don't reuse the connection, dial a new one for the next message
+						redisClient.disconnect()
 					}
 				} else {
 					Log().WithError(redisErr).Warn("Error while connecting redis")
@@ -476,13 +516,15 @@ func GuerrillaDbRedis() Decorator {
 					e.RemoteIP,
 					trimToLimit(e.MailFrom.String(), 255),
 					e.TLS)
-				// give the values to a random query batcher
-				var index int
-				err = binary.Read(rand.Reader, binary.LittleEndian, &index)
-				if err != nil {
-					panic(err)
+				// Give the values to one of the query batchers, taking them in turn.
+				// This used to draw a random index with binary.Read into an int, which
+				// encoding/binary rejects ("invalid type *int"): the error was always
+				// set, so every single message ended in the panic that followed it.
+				index, ok := nextFeeder(&feederCounter, len(feeders))
+				if !ok {
+					Log().Error("GuerrillaRedisDB has no query batcher to save the email with")
+					return NewResult(response.Canned.FailBackendTransaction), StorageNotAvailable
 				}
-				index %= len(feeders)
 				feeders[index] <- vals
 				return p.Process(e, task)
 
