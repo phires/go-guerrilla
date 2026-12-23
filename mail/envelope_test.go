@@ -1,9 +1,11 @@
 package mail
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/textproto"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -181,10 +183,19 @@ func TestEnvelopeLargeHeader(t *testing.T) {
 	if to.String() != "test@example.com" {
 		t.Error("to does not equal test@example.com, it was:", to.String())
 	}
-	header := ""
-	for i := 0; i < 17; i++ {
-		header += fmt.Sprintf("%sX-Dummy%d: %s\n", header, i, strings.Repeat("n", 68))
+	// Close to 10MiB of headers. They come in a hundred fields that are folded
+	// over many lines each: it is the size of a header that has to be parsed up to
+	// this limit, the number of its fields has a limit of its own, see
+	// TestParseHeadersFieldLimit. (This used to be 131072 fields of a line each.)
+	var hb strings.Builder
+	line := strings.Repeat("n", 68)
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&hb, "X-Dummy%d: %s\n", i, line)
+		for j := 0; j < 1470; j++ {
+			hb.WriteString(" " + line + "\n")
+		}
 	}
+	header := hb.String()
 	header += "Subject: Large Header Test"
 	fmt.Printf("Header length: %dKiB / %dMiB\n", len(header)/1024, len(header)/1024/1024)
 
@@ -280,5 +291,100 @@ func TestPoolReturnResetsEnvelope(t *testing.T) {
 	case <-returned:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the envelope did not go back to the pool after it was unlocked")
+	}
+}
+
+// envelopeWith returns an envelope whose data is header, an empty line and a body
+func envelopeWith(header string) *Envelope {
+	e := NewEnvelope("127.0.0.1", 1)
+	e.Data.WriteString(header)
+	e.Data.WriteString("\nthe body\n")
+	return e
+}
+
+// The headers of an email are parsed if there are no more than maxHeaderFields
+// of them. Every field becomes a map entry, which costs a multiple of what a
+// short field takes up in the email, so it is their number that has to be
+// limited: without a limit, ten megabytes of tiny fields were parsed into more
+// than a million entries and over a hundred megabytes, on a worker, for every
+// such email.
+func TestParseHeadersFieldLimit(t *testing.T) {
+	fields := func(n int) string {
+		var sb strings.Builder
+		sb.WriteString("Subject: the subject\n")
+		for i := 1; i < n; i++ {
+			fmt.Fprintf(&sb, "X-Field-%d: value\n", i)
+		}
+		return sb.String()
+	}
+
+	// as many as there may be
+	e := envelopeWith(fields(maxHeaderFields))
+	if err := e.ParseHeaders(); err != nil && err != io.EOF {
+		t.Fatalf("%d fields: %v", maxHeaderFields, err)
+	}
+	if len(e.Header) != maxHeaderFields || e.Subject != "the subject" {
+		t.Errorf("expected %d fields to be parsed, got %d, subject %q", maxHeaderFields, len(e.Header), e.Subject)
+	}
+
+	// one more
+	e = envelopeWith(fields(maxHeaderFields + 1))
+	err := e.ParseHeaders()
+	if !errors.Is(err, ErrTooManyHeaderFields) {
+		t.Errorf("%d fields: expected ErrTooManyHeaderFields, got %v", maxHeaderFields+1, err)
+	}
+	if e.Header != nil || e.Subject != "" {
+		t.Errorf("expected the headers not to be parsed, got %d fields, subject %q", len(e.Header), e.Subject)
+	}
+
+	// it is the fields that count, not the lines: a field may be folded over
+	// any number of them
+	var folded strings.Builder
+	folded.WriteString("Subject: the subject\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&folded, "X-Folded-%d: start\n", i)
+		for j := 0; j < 500; j++ {
+			folded.WriteString("\tcontinued\n")
+		}
+	}
+	e = envelopeWith(folded.String())
+	if err := e.ParseHeaders(); err != nil && err != io.EOF {
+		t.Fatalf("11 fields on 5011 lines: %v", err)
+	}
+	if len(e.Header) != 11 {
+		t.Errorf("expected 11 fields, got %d", len(e.Header))
+	}
+
+	// and the same field repeated counts each time
+	e = envelopeWith(strings.Repeat("Received: from somewhere\n", maxHeaderFields+1))
+	if err := e.ParseHeaders(); !errors.Is(err, ErrTooManyHeaderFields) {
+		t.Errorf("a field repeated %d times: expected ErrTooManyHeaderFields, got %v", maxHeaderFields+1, err)
+	}
+}
+
+// Close to ten megabytes of nothing but tiny header fields: the email that used
+// to cost a worker more than a hundred megabytes and over a second to parse must
+// be turned down for next to nothing.
+func TestParseHeadersManyTinyFields(t *testing.T) {
+	var sb strings.Builder
+	n := 0
+	for ; sb.Len() < 9<<20; n++ {
+		fmt.Fprintf(&sb, "h%x:\n", n)
+	}
+	e := envelopeWith(sb.String())
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := e.ParseHeaders()
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, ErrTooManyHeaderFields) {
+		t.Fatalf("%d fields: expected ErrTooManyHeaderFields, got %v", n, err)
+	}
+	if e.Header != nil {
+		t.Errorf("expected the headers not to be parsed, got %d fields", len(e.Header))
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Errorf("turning down %d MiB of headers allocated %d KiB", e.Data.Len()>>20, allocated>>10)
 	}
 }

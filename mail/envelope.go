@@ -29,7 +29,25 @@ func init() {
 	Dec = mime.WordDecoder{}
 }
 
+// maxHeaderChunk is how long the header section of an email may be for
+// ParseHeaders to find its end: 10MiB, which is the default limit for a whole
+// email.
 const maxHeaderChunk = 1 + (10240 << 10) // 10MB
+
+// maxHeaderFields is how many header fields an email may have for ParseHeaders
+// to parse them. Real emails have a few dozen.
+//
+// What a header section costs to parse depends on the number of its fields far
+// more than on its size: each field becomes a map entry, which takes a multiple
+// of the few bytes that a short field takes in the email. Ten megabytes of tiny
+// fields are more than a million entries and well over a hundred megabytes, on a
+// worker, for every such email that somebody cares to send. Ten megabytes in a
+// thousand fields cost little more than the ten megabytes.
+const maxHeaderFields = 1000
+
+// ErrTooManyHeaderFields is returned by ParseHeaders for an email that has more
+// than maxHeaderFields header fields. Its headers are not parsed.
+var ErrTooManyHeaderFields = errors.New("too many header fields")
 
 // Address encodes an email address of the form `<user@host>`
 type Address struct {
@@ -173,7 +191,9 @@ func queuedID(clientID uint64) string {
 
 // ParseHeaders parses the headers into Header field of the Envelope struct.
 // Data buffer must be full before calling.
-// It assumes that at most 30kb of email data can be a header
+// It assumes that at most maxHeaderChunk (10MiB) of email data can be a header,
+// and returns ErrTooManyHeaderFields, leaving Header nil, if the header has more
+// than maxHeaderFields fields.
 // Decoding of encoding to UTF is only done on the Subject, where the result is assigned to the Subject field
 func (e *Envelope) ParseHeaders() error {
 	var err error
@@ -181,7 +201,7 @@ func (e *Envelope) ParseHeaders() error {
 		return errors.New("headers already parsed")
 	}
 	buf := e.Data.Bytes()
-	// find where the header ends, assuming that over 30 kb would be max
+	// find where the header ends, assuming that over maxHeaderChunk would be max
 	if len(buf) > maxHeaderChunk {
 		buf = buf[:maxHeaderChunk]
 	}
@@ -189,6 +209,9 @@ func (e *Envelope) ParseHeaders() error {
 	headerEnd := bytes.Index(buf, []byte{'\n', '\n'}) // the first two new-lines chars are the End Of Header
 	if headerEnd > -1 {
 		header := buf[0 : headerEnd+2]
+		if tooManyHeaderFields(header) {
+			return fmt.Errorf("%w: more than %d", ErrTooManyHeaderFields, maxHeaderFields)
+		}
 		headerReader := textproto.NewReader(bufio.NewReader(bytes.NewBuffer(header)))
 		e.Header, err = headerReader.ReadMIMEHeader()
 		if err == nil || err == io.EOF {
@@ -201,6 +224,25 @@ func (e *Envelope) ParseHeaders() error {
 		err = errors.New("header not found")
 	}
 	return err
+}
+
+// tooManyHeaderFields reports whether the header section in header has more
+// than maxHeaderFields fields. A field starts with every line that is not the
+// continuation of the one before it, i.e. that does not begin with a space or a
+// tab. It stops counting as soon as it knows.
+func tooManyHeaderFields(header []byte) bool {
+	fields := 0
+	lineStart := true
+	for _, c := range header {
+		if lineStart && c != ' ' && c != '\t' && c != '\n' {
+			fields++
+			if fields > maxHeaderFields {
+				return true
+			}
+		}
+		lineStart = c == '\n'
+	}
+	return false
 }
 
 // Len returns the number of bytes that would be in the reader returned by NewReader()
