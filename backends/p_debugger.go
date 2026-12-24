@@ -49,7 +49,11 @@ func Debugger() Decorator {
 					Log().Infof("Mail from: %s / to: %v", e.MailFrom.String(), e.RcptTo)
 					Log().Info("Headers are:", e.Header)
 					Log().Infof("Subject is: %s", e.Subject)
-					Log().Infof("Data is: %s", e.Data.String())
+					if e.BinaryMIME {
+						Log().Infof("BINARYMIME message: %d bytes", e.Data.Len())
+					} else {
+						Log().Infof("Data is: %s", e.Data.String())
+					}
 				}
 
 				if config.SleepSec > 0 {

@@ -128,6 +128,10 @@ type Responses struct {
 	FailNoSenderRcptCmd          *Response
 	FailUnauthPipelining         *Response
 	FailNoRecipientsDataCmd      *Response
+	FailBDATSyntax               *Response
+	FailBDATSequence             *Response
+	FailBodySyntax               *Response
+	FailBodyUnsupported          *Response
 	FailUnrecognizedCmd          *Response
 	FailMaxUnrecognizedCmd       *Response
 	FailSyntaxError              *Response
@@ -163,6 +167,7 @@ type Responses struct {
 	SuccessNoopCmd       *Response
 	SuccessQuitCmd       *Response
 	SuccessDataCmd       *Response
+	SuccessBDATCmd       *Response
 	SuccessStartTLSCmd   *Response
 	SuccessMessageQueued *Response
 }
@@ -283,6 +288,41 @@ func init() {
 	Canned.SuccessDataCmd = &Response{
 		BasicCode: 354,
 		Comment:   "354 Enter message, ending with '.' on a line by itself",
+	}
+
+	Canned.SuccessBDATCmd = &Response{
+		EnhancedCode: OtherStatus,
+		BasicCode:    250,
+		Class:        ClassSuccess,
+		Comment:      "OK: chunk received",
+	}
+
+	Canned.FailBDATSyntax = &Response{
+		EnhancedCode: InvalidCommandArguments,
+		BasicCode:    501,
+		Class:        ClassPermanentFailure,
+		Comment:      "Syntax: BDAT <size> [LAST]",
+	}
+
+	Canned.FailBDATSequence = &Response{
+		EnhancedCode: InvalidCommand,
+		BasicCode:    503,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: bad sequence of commands, RSET required",
+	}
+
+	Canned.FailBodySyntax = &Response{
+		EnhancedCode: InvalidCommandArguments,
+		BasicCode:    501,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: invalid or repeated BODY parameter",
+	}
+
+	Canned.FailBodyUnsupported = &Response{
+		EnhancedCode: InvalidCommandArguments,
+		BasicCode:    555,
+		Class:        ClassPermanentFailure,
+		Comment:      "Error: unsupported BODY parameter",
 	}
 
 	Canned.SuccessStartTLSCmd = &Response{

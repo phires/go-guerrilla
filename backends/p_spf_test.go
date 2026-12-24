@@ -85,11 +85,11 @@ func useSPFResolver(t *testing.T, resolver *fakeSPFResolver, timeout time.Durati
 
 func TestSpf(t *testing.T) {
 	useSPFResolver(t, &fakeSPFResolver{
-		txt: map[string]string{"guerrillamail.com": "v=spf1 ip4:168.119.142.36 -all"},
+		txt: map[string]string{"example.com": "v=spf1 ip4:192.0.2.10 -all"},
 	}, 5*time.Second)
 
-	e := mail.NewEnvelope("168.119.142.36", 1) //DNS spf ip record
-	e.MailFrom = mail.Address{User: "test", Host: "guerrillamail.com"}
+	e := mail.NewEnvelope("192.0.2.10", 1)
+	e.MailFrom = mail.Address{User: "test", Host: "example.com"}
 	e.Data.WriteString("Subject: Test\n\nThis is a test nbnb nbnb hgghgh nnnbnb nbnbnb nbnbn.")
 
 	l, _ := log.GetLogger("./test_spf.log", "debug")

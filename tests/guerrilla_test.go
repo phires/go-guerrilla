@@ -79,7 +79,7 @@ var configJson = `
     "log_file" : "./testlog",
     "log_level" : "debug",
     "pid_file" : "go-guerrilla.pid",
-    "allowed_hosts": ["spam4.me","grr.la"],
+    "allowed_hosts": ["alias.example","inbox.example"],
     "backend_config" :
         {
             "log_received_mails" : true
@@ -87,15 +87,15 @@ var configJson = `
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2526", 
             "max_clients": 2,
             "log_file" : "",
 			"tls" : {
-				"private_key_file":"/this/will/be/ignored/guerrillamail.com.key.pem",
-            	"public_key_file":"/this/will/be/ignored//guerrillamail.com.crt",
+				"private_key_file":"/this/will/be/ignored/example.com.key.pem",
+				"public_key_file":"/this/will/be/ignored/example.com.crt",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -103,7 +103,7 @@ var configJson = `
 
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "smtp_banner":"ESMTP ready",
             "max_size":1000001,
             "timeout":180,
@@ -111,8 +111,8 @@ var configJson = `
             "max_clients":1,
             "log_file" : "",
 			"tls" : {
-				"private_key_file":"/this/will/be/ignored/guerrillamail.com.key.pem",
-            	"public_key_file":"/this/will/be/ignored/guerrillamail.com.crt",
+				"private_key_file":"/this/will/be/ignored/example.com.key.pem",
+				"public_key_file":"/this/will/be/ignored/example.com.crt",
 				"start_tls_on":false,
             	"tls_always_on":true
 			}
@@ -173,11 +173,11 @@ func cleanTestArtifacts(t *testing.T) {
 		t.Error("could not delete ./go-guerrilla2.pid", err)
 	}
 
-	if err := deleteIfExists("./mail.guerrillamail.com.cert.pem"); err != nil {
-		t.Error("could not delete ./mail.guerrillamail.com.cert.pem", err)
+	if err := deleteIfExists("./mail.example.com.cert.pem"); err != nil {
+		t.Error("could not delete ./mail.example.com.cert.pem", err)
 	}
-	if err := deleteIfExists("./mail.guerrillamail.com.key.pem"); err != nil {
-		t.Error("could not delete ./mail.guerrillamail.com.key.pem", err)
+	if err := deleteIfExists("./mail.example.com.key.pem"); err != nil {
+		t.Error("could not delete ./mail.example.com.key.pem", err)
 	}
 
 }
@@ -256,7 +256,7 @@ func TestGreeting(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 			t.FailNow()
-		} else if want := "220 mail.guerrillamail.com\r\n"; greeting != want {
+		} else if want := "220 mail.example.com\r\n"; greeting != want {
 			t.Errorf("default greeting = %q, want %q", greeting, want)
 		}
 		_ = conn.Close()
@@ -280,7 +280,7 @@ func TestGreeting(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 			t.FailNow()
-		} else if want := "220 mail.guerrillamail.com ESMTP ready\r\n"; greeting != want {
+		} else if want := "220 mail.example.com ESMTP ready\r\n"; greeting != want {
 			t.Errorf("custom TLS greeting = %q, want %q", greeting, want)
 		}
 		_ = conn.Close()
@@ -379,18 +379,17 @@ func TestRFC2821LimitRecipients(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// RCPT is only accepted inside a transaction
-			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>"); err != nil {
 				t.Error("MAIL FROM command failed", err.Error())
 			}
 
 			for i := 0; i < 101; i++ {
-				//fmt.Println(fmt.Sprintf("RCPT TO:test%d@grr.la", i))
-				if _, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<test%d@grr.la>", i)); err != nil {
+				if _, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<test%d@inbox.example>", i)); err != nil {
 					t.Error("RCPT TO", err.Error())
 					break
 				}
 			}
-			response, err := Command(conn, bufin, "RCPT TO:<last@grr.la>")
+			response, err := Command(conn, bufin, "RCPT TO:<last@inbox.example>")
 			if err != nil {
 				t.Error("rcpt command failed", err.Error())
 			}
@@ -432,11 +431,11 @@ func TestRFC2832LimitLocalPart(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// RCPT is only accepted inside a transaction
-			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>"); err != nil {
 				t.Error("MAIL FROM command failed", err.Error())
 			}
 			// repeat > 64 characters in local part
-			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@grr.la>", strings.Repeat("a", rfc5321.LimitLocalPart+1)))
+			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@inbox.example>", strings.Repeat("a", rfc5321.LimitLocalPart+1)))
 			if err != nil {
 				t.Error("rcpt command failed", err.Error())
 			}
@@ -446,7 +445,7 @@ func TestRFC2832LimitLocalPart(t *testing.T) {
 			}
 			// what about if it's exactly 64?
 			// repeat > 64 characters in local part
-			response, err = Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@grr.la>", strings.Repeat("a", rfc5321.LimitLocalPart-1)))
+			response, err = Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@inbox.example>", strings.Repeat("a", rfc5321.LimitLocalPart-1)))
 			if err != nil {
 				t.Error("rcpt command failed", err.Error())
 			}
@@ -488,11 +487,13 @@ func TestRFC2821LimitPath(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// RCPT is only accepted inside a transaction
-			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>"); err != nil {
 				t.Error("MAIL FROM command failed", err.Error())
 			}
-			// repeat > 256 characters in local part
-			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@grr.la>", strings.Repeat("a", 257-7)))
+			// The brackets and @ count towards the path length.
+			local := strings.Repeat("a", rfc5321.LimitLocalPart)
+			domain := strings.Repeat("b", rfc5321.LimitPath-len("<"+local+"@.test>")) + ".test"
+			response, err := Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@b%s>", local, domain))
 			if err != nil {
 				t.Error("rcpt command failed", err.Error())
 			}
@@ -501,8 +502,7 @@ func TestRFC2821LimitPath(t *testing.T) {
 				t.Error("Server did not respond with", expected, ", it said:"+response)
 			}
 			// what about if it's exactly 256?
-			response, err = Command(conn, bufin,
-				fmt.Sprintf("RCPT TO:<%s@%s.la>", strings.Repeat("a", 64), strings.Repeat("b", 186)))
+			response, err = Command(conn, bufin, fmt.Sprintf("RCPT TO:<%s@%s>", local, domain))
 			if err != nil {
 				t.Error("rcpt command failed", err.Error())
 			}
@@ -541,7 +541,7 @@ func TestRFC2821LimitDomain(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// RCPT is only accepted inside a transaction
-			if _, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>"); err != nil {
+			if _, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>"); err != nil {
 				t.Error("MAIL FROM command failed", err.Error())
 			}
 			// repeat > 64 characters in local part
@@ -555,7 +555,7 @@ func TestRFC2821LimitDomain(t *testing.T) {
 			}
 			// what about if it's exactly 255?
 			response, err = Command(conn, bufin,
-				fmt.Sprintf("RCPT TO:<a@%s.la>", strings.Repeat("b", 255-6)))
+				fmt.Sprintf("RCPT TO:<a@%s.test>", strings.Repeat("b", 255-8)))
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -595,7 +595,7 @@ func TestMailFromCmd(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// Basic valid address
-			response, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			response, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -615,7 +615,7 @@ func TestMailFromCmd(t *testing.T) {
 			}
 
 			// Basic valid address (RfC)
-			response, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			response, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -756,7 +756,7 @@ func TestMailFromCmd(t *testing.T) {
 
 			/*
 				// todo SMTPUTF8 not implemented for now,
-				response, err = Command(conn, bufin, "MAIL FROM:<anöthertest@grr.la>")
+				response, err = Command(conn, bufin, "MAIL FROM:<anöthertest@inbox.example>")
 				if err != nil {
 					t.Error("command failed", err.Error())
 				}
@@ -777,7 +777,7 @@ func TestMailFromCmd(t *testing.T) {
 			}
 
 			// 8BITMIME (RfC 6152)
-			response, err = Command(conn, bufin, "MAIL FROM:<test@grr.la> BODY=8BITMIME")
+			response, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example> BODY=8BITMIME")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -878,7 +878,7 @@ func TestHeloEhlo(t *testing.T) {
 				}
 			}
 
-			expected = fmt.Sprintf("250-%s Hello\r\n250-SIZE 100017\r\n250-PIPELINING\r\n250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250 HELP\r\n", hostname)
+			expected = fmt.Sprintf("250-%s Hello\r\n250-SIZE 100017\r\n250-PIPELINING\r\n250-CHUNKING\r\n250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250 HELP\r\n", hostname)
 			if fullresp != expected {
 				t.Error("Server did not respond with [" + expected + "], it said [" + fullresp + "]")
 			}
@@ -923,11 +923,11 @@ func TestNestedMailCmd(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 			// repeat > 64 characters in local part
-			_, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			_, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
-			response, err := Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			response, err := Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -939,7 +939,7 @@ func TestNestedMailCmd(t *testing.T) {
 			if _, err := Command(conn, bufin, "HELO localtester"); err != nil {
 				t.Error("Hello command failed", err.Error())
 			}
-			response, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			response, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -957,7 +957,7 @@ func TestNestedMailCmd(t *testing.T) {
 				t.Error("Server did not respond with", expected, ", it said:"+response)
 			}
 
-			response, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			response, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -1039,12 +1039,12 @@ func TestDataMaxLength(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 
-			_, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			_, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
 			//fmt.Println(response)
-			_, err = Command(conn, bufin, "RCPT TO:<test@grr.la>")
+			_, err = Command(conn, bufin, "RCPT TO:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -1088,38 +1088,20 @@ func TestDataCommand(t *testing.T) {
 		t.FailNow()
 	}
 	defer cleanTestArtifacts(t)
-	testHeader :=
-		"Subject: =?Shift_JIS?B?W4NYg06DRYNGg0GBRYNHg2qDYoNOg1ggg0GDSoNFg5ODZ12DQYNKg0WDk4Nn?=\r\n" +
-			"\t=?Shift_JIS?B?k2+YXoqul7mCzIKokm2C54K5?=\r\n"
-
-	email :=
-		"Delivered-To: test@sharklasers.com\r\n" +
-			"\tReceived: from mail.guerrillamail.com (mail.guerrillamail.com  [104.218.55.28:44246])\r\n" +
-			"\tby grr.la with SMTP id 2ab4220fdd6a7b877ae81241cd5a406a@grr.la;\r\n" +
-			"\tWed, 18 Jan 2017 15:43:29 +0000\r\n" +
-			"Received: by 192.99.19.220 with HTTP; Wed, 18 Jan 2017 15:43:29 +0000\r\n" +
-			"MIME-Version: 1.0\r\n" +
-			"Message-ID: <230b4719d1e4513654536bf00b90cfc18c33@guerrillamail.com>\r\n" +
-			"Date: Wed, 18 Jan 2017 15:43:29 +0000\r\n" +
-			"To: \"test@grr.la\" <test@grr.la>\r\n" +
-			"From: <62vk44+nziwnkw@guerrillamail.com>\r\n" +
-			"Subject: test\r\n" +
-			"X-Originating-IP: [60.241.160.150]\r\n" +
-			"Content-Type: text/plain; charset=\"utf-8\"\r\n" +
-			"Content-Transfer-Encoding: quoted-printable\r\n" +
-			"X-Domain-Signer: PHP mailDomainSigner 0.2-20110415 <http://code.google.com/p/php-mail-domain-signer/>\r\n" +
-			"DKIM-Signature: v=1; a=rsa-sha256; s=highgrade; d=guerrillamail.com; l=182;\r\n" +
-			"\tt=1484754209; c=relaxed/relaxed; h=to:from:subject;\r\n" +
-			"\tbh=GHSgjHpBp5QjNn9tzfug681+RcWMOUgpwAuTzppM5wY=;\r\n" +
-			"\tb=R7FxWgACnT+pKXqEg15qgzH4ywMFRx5pDlIFCnSt1BfwmLvZPZK7oOLrbiRoGGR2OJnSfyCxeASH\r\n" +
-			"\t019LNeLB/B8o+fMRX87m/tBpqIZ2vgXdT9rUCIbSDJnYoCHXakGcF+zGtTE3SEksMbeJQ76aGj6M\r\n" +
-			"\tG80p76IT2Xu3iDJLYYWxcAeX+7z4M/bbYNeqxMQcXYZp1wNYlSlHahL6RDUYdcqikDqKoXmzMNVd\r\n" +
-			"\tDr0EbH9iiu1DQtfUDzVE5LLus1yn36WU/2KJvEak45gJvm9s9J+Xrcb882CaYkxlAbgQDz1KeQLf\r\n" +
-			"\teUyNspyAabkh2yTg7kOvNZSOJtbMSQS6/GMxsg==\r\n" +
-			"\r\n" +
-			"test=0A.mooo=0A..mooo=0Atest=0A.=0A=0A=0A=0A=0A=0A----=0ASent using Guerril=\r\n" +
-			"lamail.com=0ABlock or report abuse: https://www.guerrillamail.com//abuse/?a=\r\n" +
-			"=3DVURnES0HUaZbhA8%3D=0A\r\n.\r\n"
+	const email = "Delivered-To: test@inbox.example\r\n" +
+		"Received: from sender.example (sender.example [192.0.2.1])\r\n" +
+		"\tby mail.example.com with SMTP id test123;\r\n" +
+		"\tWed, 18 Jan 2017 15:43:29 +0000\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Message-ID: <test123@sender.example>\r\n" +
+		"Date: Wed, 18 Jan 2017 15:43:29 +0000\r\n" +
+		"To: \"test@inbox.example\" <test@inbox.example>\r\n" +
+		"From: <sender+tag@sender.example>\r\n" +
+		"Subject: test\r\n" +
+		"Content-Type: text/plain; charset=\"utf-8\"\r\n" +
+		"Content-Transfer-Encoding: quoted-printable\r\n" +
+		"\r\n" +
+		"test=0A.mooo=0A..mooo=0Atest=0A.=0A"
 
 	if startErrors := app.Start(); startErrors == nil {
 		conn, bufin, err := Connect(config.Servers[0], 20)
@@ -1133,12 +1115,12 @@ func TestDataCommand(t *testing.T) {
 				t.Error("Hello command failed", err.Error())
 			}
 
-			_, err = Command(conn, bufin, "MAIL FROM:<test@grr.la>")
+			_, err = Command(conn, bufin, "MAIL FROM:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
 			//fmt.Println(response)
-			_, err = Command(conn, bufin, "RCPT TO:<test@grr.la>")
+			_, err = Command(conn, bufin, "RCPT TO:<test@inbox.example>")
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
@@ -1147,18 +1129,10 @@ func TestDataCommand(t *testing.T) {
 			if err != nil {
 				t.Error("command failed", err.Error())
 			}
-			/*
-				response, err = Command(
-					conn,
-					bufin,
-					testHeader+"\r\nHello World\r\n.\r\n")
-			*/
-			_ = testHeader
-			response, err := Command(
-				conn,
-				bufin,
-				email+"\r\n.\r\n")
-			//expected := "500 Line too long"
+			response, err := Command(conn, bufin, email+"\r\n.")
+			if err != nil {
+				t.Fatal("sending DATA failed", err)
+			}
 			expected := "250 2.0.0 OK: queued as "
 			if strings.Index(response, expected) != 0 {
 				t.Error("Server did not respond with", expected, ", it said:"+response, err)

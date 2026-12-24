@@ -18,7 +18,7 @@ import (
 // ----------------------------------------------------------------------------------
 // Processor Name: GuerrillaRedisDB
 // ----------------------------------------------------------------------------------
-// Description   : Saves the body to redis, meta data to SQL. Example only.
+// Description   : Stores compressed messages in Redis and batches metadata inserts into SQL.
 //
 //	: Limitation: it doesn't save multiple recipients or validate them
 //
@@ -371,8 +371,8 @@ func nextFeeder(counter *atomic.Uint64, n int) (index int, ok bool) {
 	return int((counter.Add(1) - 1) % uint64(n)), true
 }
 
-// GuerrillaDbRedis is a specialized processor for Guerrilla mail. It is here as an example.
-// It's an example of a 'monolithic' processor.
+// GuerrillaDbRedis stores the first recipient's message in Redis and its metadata
+// in SQL. If the Redis write fails, the SQL row includes the compressed message.
 func GuerrillaDbRedis() Decorator {
 
 	g := GuerrillaDBAndRedisBackend{}
@@ -510,7 +510,7 @@ func GuerrillaDbRedis() Decorator {
 					trimToLimit(e.MailFrom.String(), 255),
 					trimToLimit(e.Subject, 255),
 					body,
-					data.String(),
+					compressedMailValue(e, data.String()),
 					hash,
 					trimToLimit(to, 255),
 					e.RemoteIP,

@@ -247,6 +247,7 @@ func TestPoolReturnResetsEnvelope(t *testing.T) {
 	e := pool.Borrow("192.0.2.1", 1)
 	e.Helo = "a.example.net"
 	e.MailFrom = Address{User: "alice", Host: "a.example.net"}
+	e.BinaryMIME = true
 	e.PushRcpt(Address{User: "bob", Host: "example.com"})
 	e.Data.WriteString("Subject: hi\n\nbody\n")
 	e.Subject = "hi"
@@ -266,7 +267,7 @@ func TestPoolReturnResetsEnvelope(t *testing.T) {
 	if len(next.RcptTo) != 0 {
 		t.Errorf("the recipients survived the pool: %v", next.RcptTo)
 	}
-	if next.Data.Len() != 0 || next.Subject != "" || next.Header != nil || len(next.Hashes) != 0 ||
+	if next.BinaryMIME || next.Data.Len() != 0 || next.Subject != "" || next.Header != nil || len(next.Hashes) != 0 ||
 		next.DeliveryHeader != "" || len(next.Values) != 0 {
 		t.Errorf("the message survived the pool: %+v", next)
 	}
@@ -386,5 +387,25 @@ func TestParseHeadersManyTinyFields(t *testing.T) {
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
 		t.Errorf("turning down %d MiB of headers allocated %d KiB", e.Data.Len()>>20, allocated>>10)
+	}
+}
+
+func TestParseHeadersCRLF(t *testing.T) {
+	const field = "Received: by mx.example.net\r\n\tfrom client.example.net\r\n"
+	raw := "Subject: test\r\n" + strings.Repeat(field, maxHeaderFields-1) +
+		"\r\nSubject: body\n\n.\r\n"
+	e := NewEnvelope("127.0.0.1", 1)
+	e.Data.WriteString(raw)
+	if err := e.ParseHeaders(); err != nil {
+		t.Fatal(err)
+	}
+	if e.Subject != "test" || len(e.Header["Received"]) != maxHeaderFields-1 ||
+		len(e.Header["Subject"]) != 1 || e.Data.String() != raw {
+		t.Error("expected intact CRLF headers and unchanged message data")
+	}
+	e.ResetTransaction()
+	e.Data.WriteString(field + raw)
+	if err := e.ParseHeaders(); !errors.Is(err, ErrTooManyHeaderFields) {
+		t.Errorf("expected ErrTooManyHeaderFields, got %v", err)
 	}
 }

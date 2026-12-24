@@ -145,6 +145,9 @@ type Envelope struct {
 	Helo string
 	// Sender
 	MailFrom Address
+	// BinaryMIME is true when MAIL FROM specified BODY=BINARYMIME.
+	// Processors must preserve every byte of Data, including NUL and bare CR/LF.
+	BinaryMIME bool
 	// Recipients
 	RcptTo []Address
 	// Data stores the header and message body
@@ -199,7 +202,6 @@ func queuedID(clientID uint64) string {
 // than maxHeaderFields fields.
 // Decoding of encoding to UTF is only done on the Subject, where the result is assigned to the Subject field
 func (e *Envelope) ParseHeaders() error {
-	var err error
 	if e.Header != nil {
 		return errors.New("headers already parsed")
 	}
@@ -209,43 +211,43 @@ func (e *Envelope) ParseHeaders() error {
 		buf = buf[:maxHeaderChunk]
 	}
 
-	headerEnd := bytes.Index(buf, []byte{'\n', '\n'}) // the first two new-lines chars are the End Of Header
-	if headerEnd > -1 {
-		header := buf[0 : headerEnd+2]
-		if tooManyHeaderFields(header) {
-			return fmt.Errorf("%w: more than %d", ErrTooManyHeaderFields, maxHeaderFields)
+	header, err := messageHeader(buf)
+	if err != nil {
+		return err
+	}
+	headerReader := textproto.NewReader(bufio.NewReader(bytes.NewReader(header)))
+	e.Header, err = headerReader.ReadMIMEHeader()
+	if err == nil || err == io.EOF {
+		if subject, ok := e.Header["Subject"]; ok {
+			e.Subject = MimeHeaderDecode(subject[0])
 		}
-		headerReader := textproto.NewReader(bufio.NewReader(bytes.NewBuffer(header)))
-		e.Header, err = headerReader.ReadMIMEHeader()
-		if err == nil || err == io.EOF {
-			// decode the subject
-			if subject, ok := e.Header["Subject"]; ok {
-				e.Subject = MimeHeaderDecode(subject[0])
-			}
-		}
-	} else {
-		err = errors.New("header not found")
 	}
 	return err
 }
 
-// tooManyHeaderFields reports whether the header section in header has more
-// than maxHeaderFields fields. A field starts with every line that is not the
-// continuation of the one before it, i.e. that does not begin with a space or a
-// tab. It stops counting as soon as it knows.
-func tooManyHeaderFields(header []byte) bool {
+// DATA normalizes CRLF to LF, BDAT preserves the original line endings.
+// Stop at the first empty line in either format, before counting it or any
+// part of the body towards the field limit.
+func messageHeader(buf []byte) ([]byte, error) {
 	fields := 0
-	lineStart := true
-	for _, c := range header {
-		if lineStart && c != ' ' && c != '\t' && c != '\n' {
+	for start := 0; start < len(buf); {
+		n := bytes.IndexByte(buf[start:], '\n')
+		if n < 0 {
+			break
+		}
+		line := buf[start : start+n]
+		start += n + 1
+		if len(line) == 0 || (len(line) == 1 && line[0] == '\r') {
+			return buf[:start], nil
+		}
+		if line[0] != ' ' && line[0] != '\t' {
 			fields++
 			if fields > maxHeaderFields {
-				return true
+				return nil, fmt.Errorf("%w: more than %d", ErrTooManyHeaderFields, maxHeaderFields)
 			}
 		}
-		lineStart = c == '\n'
 	}
-	return false
+	return nil, errors.New("header not found")
 }
 
 // Len returns the number of bytes that would be in the reader returned by NewReader()
@@ -276,6 +278,7 @@ func (e *Envelope) ResetTransaction() {
 	e.Unlock()
 
 	e.MailFrom = Address{}
+	e.BinaryMIME = false
 	e.RcptTo = []Address{}
 	// reset the data buffer, keep it allocated
 	e.Data.Reset()

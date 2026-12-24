@@ -5,7 +5,7 @@ Go-Guerrilla SMTP Daemon
 A lightweight SMTP server written in Go, made for receiving large volumes of mail.
 To be used as a package in your Go project, or as a stand-alone daemon by running the "guerrillad" binary.
 
-Original author of this projekt is https://github.com/flashmob.
+Originally written by [Flashmob](https://github.com/flashmob).
 
 Supports MySQL, Redis, [S3](#saving-email-to-s3) and [Azure Blob Storage](#saving-email-to-azure-blob-storage)
 out of the box. Third-party _processors_ include
@@ -16,14 +16,8 @@ See below for a list of available processors.
 
 ### What is Go-Guerrilla?
 
-It's an SMTP server written in Go, for the purpose of receiving large volumes of email.
-It started as a project for GuerrillaMail.com which processes millions of emails every day,
-and needed a daemon with less bloat & written in a more memory-safe language that can 
-take advantage of modern multi-core architectures.
-
-The purpose of this daemon is to grab the email, save it,
-and disconnect as quickly as possible, essentially performing the services of a
-Mail Transfer Agent (MTA) without the sending functionality.
+Go-Guerrilla accepts incoming email over SMTP and passes it to a configurable
+backend for storage or processing. It does not send outgoing mail.
 
 The software also includes a modular backend implementation, which can extend the email
 processing functionality to whatever needs you may require. We refer to these modules as 
@@ -54,6 +48,7 @@ Reload TLS configuration, change most other settings on the fly.
 - Be a gentleman to the garbage collector: resources are pooled & recycled where possible.
 - Modular [Backend system](https://github.com/phires/go-guerrilla/wiki/Backends,-configuring-and-extending) 
 - Modern TLS support (STARTTLS or SMTPS).
+- SMTP `DATA` and [RFC 3030 CHUNKING and BINARYMIME](#receiving-mail-with-bdat).
 - Can be [used as a package](https://github.com/phires/go-guerrilla/wiki/Using-as-a-package) in your Go project. 
 Get started in just a few lines of code!
 - [Fuzz tested](https://github.com/phires/go-guerrilla/wiki/Fuzz-testing). 
@@ -66,6 +61,47 @@ Get started in just a few lines of code!
 - Modular [backend system](https://github.com/phires/go-guerrilla/wiki/Backends,-configuring-and-extending)
  structured using a [decorator-like pattern](https://en.wikipedia.org/wiki/Decorator_pattern) which allows the chaining of components (a.k.a. _Processors_) via the config.  
 - Built-in storage for MySQL, Redis, S3 and Azure Blob Storage, plus third-party processors.
+
+#### Receiving mail with BDAT
+
+Go-Guerrilla advertises `CHUNKING` in its `EHLO` reply by default. After
+`MAIL FROM` and at least one accepted `RCPT TO`, a client can send
+`BDAT <size> [LAST]` followed immediately by exactly that many bytes.
+Each successful chunk gets a `250` reply. The final chunk can be empty
+(`BDAT 0 LAST`). See [RFC 3030, section 2](https://www.rfc-editor.org/rfc/rfc3030.html#section-2).
+
+The server buffers the message in memory. `max_size` applies to the sum of
+all chunk payloads, including CRLF. The save processors run once, on `LAST`.
+Use `RSET` to abandon an unfinished message or recover after a rejected
+chunk. If the server cannot determine a chunk's length or the command
+lacks CRLF, it sends `501` and closes the connection.
+
+#### Enabling BINARYMIME
+
+**BINARYMIME is off by default.** The server omits it from `EHLO` and rejects
+`BODY=BINARYMIME` with `555`. Ordinary `BDAT` and `DATA` remain available.
+Before enabling it, check that every processor and storage system can preserve
+arbitrary bytes. For `Sql` and the SQL fallback of `GuerrillaRedisDB`, follow
+the [MySQL schema and migration guide](schema/mysql/README.md).
+
+Set `"enable_binarymime": true` in each relevant entry of `servers`
+(`ServerConfig.EnableBinaryMIME` in Go). On a new connection, check for both
+`CHUNKING` and `BINARYMIME` in the `EHLO` reply, then send
+`MAIL FROM:<sender@example.org> BODY=BINARYMIME`.
+This transaction requires `BDAT`. A `DATA` command returns `503`
+and requires `RSET`. A new transaction can use `DATA` again.
+See [RFC 3030, section 3](https://www.rfc-editor.org/rfc/rfc3030.html#section-3).
+
+When `Envelope.BinaryMIME` is true, processors must preserve every byte of
+`Envelope.Data`, including NULs and invalid UTF-8. The `Header` processor
+prepends CRLF delivery headers. The `Debugger` logs the message size instead
+of writing binary content to the log.
+
+The setting controls negotiation only. If the sender omits the `BODY` parameter,
+a `Content-Transfer-Encoding: binary` header alone does not cause rejection
+or set `Envelope.BinaryMIME`.
+Go-Guerrilla does not generate an automatic delivery status notification
+for this mismatch.
 
 ### Roadmap / Contributing 
 
@@ -89,7 +125,9 @@ $ make guerrillad
 This will create a executable file named `guerrillad` that's ready to run.
 See the [build notes](https://github.com/phires/go-guerrilla/wiki/Build-Notes) for more details.
 
-Next, copy the `goguerrilla.conf.sample` file to `goguerrilla.conf.json`. 
+Next, copy the `goguerrilla.conf.sample` file to `goguerrilla.conf.json`.
+Replace the example domains in `allowed_hosts` with the domains you receive
+mail for and set `host_name` and `primary_mail_host` to your server's hostname.
 You may need to customize the `pid_file` setting to somewhere local, 
 and also set `tls_always_on` to false if you don't have a valid certificate setup yet. 
 
@@ -250,14 +288,15 @@ There are a few default _processors_ to get you started.
 |Redis|Saves the email data to Redis.|
 |[S3](#saving-email-to-s3)|Saves each message to Amazon S3 or an S3-compatible service.|
 |[AzureBlob](#saving-email-to-azure-blob-storage)|Saves each message as an Azure block blob.|
-|GuerrillaDbRedis|A 'monolithic' processor used at Guerrilla Mail; included for example
+|GuerrillaRedisDB|Stores the compressed message in Redis and batches metadata inserts into SQL. If the Redis write fails, SQL also stores the message. Only the first recipient is processed.|
 
 ### Object storage
 
 Put `S3` or `AzureBlob` last in the save chain. Each SMTP transaction writes one
 `message/rfc822` object, even with multiple recipients. The object contains
 the headers and body as received by the backend, including MIME attachments.
-The SMTP reader removes dot-stuffing and normalizes line endings to LF.
+`DATA` removes dot-stuffing and normalizes line endings to LF.
+`BDAT` preserves the payload bytes, including leading dots and CRLF.
 Add `Header` after `Hasher` to include Go-Guerrilla's delivery headers.
 
 Both examples store mail under `inbox/<queue-id>`. The prefix is optional and used
@@ -413,7 +452,7 @@ Philipp Resch, Contact: phil@2kd.de
 
 Former Project Lead:
 --------------------
-Flashmob, GuerrillaMail.com, Contact: flashmob@gmail.com
+Flashmob, Contact: flashmob@gmail.com
 
 Major Contributors: 
 -------------------
