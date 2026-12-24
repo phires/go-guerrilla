@@ -744,11 +744,6 @@ func (s *server) handleClient(client *client) {
 	// peer, or the address from a PROXY header that came from an authorized proxy.
 	xclientPeer := peerIP
 
-	// Initial greeting
-	greeting := fmt.Sprintf("220 %s SMTP Guerrilla(%s) #%d (%d) %s",
-		sc.Hostname, Version, client.ID,
-		s.clientPool.GetActiveClientsCount(), time.Now().Format(time.RFC3339))
-
 	helo := fmt.Sprintf("250 %s Hello", sc.Hostname)
 	// ehlo is a multi-line reply and need additional \r\n at the end
 	ehlo := fmt.Sprintf("250-%s Hello\r\n", sc.Hostname)
@@ -891,7 +886,7 @@ func (s *server) handleClient(client *client) {
 			}
 
 		case ClientGreeting:
-			client.sendResponse(greeting)
+			client.sendResponse(sc.smtpGreeting())
 			client.state = ClientCmd
 
 		case ClientCmd:

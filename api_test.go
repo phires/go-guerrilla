@@ -91,6 +91,50 @@ func TestSMTPCustomServer(t *testing.T) {
 
 }
 
+func TestSMTPBannerReload(t *testing.T) {
+	const iface = "127.0.0.1:0"
+	config := func(banner string) AppConfig {
+		return AppConfig{
+			LogFile: log.OutputOff.String(),
+			Servers: []ServerConfig{{
+				ListenInterface: iface, IsEnabled: true, Hostname: "mail.example.org", SMTPBanner: banner,
+			}},
+		}
+	}
+	cfg := config("")
+	d := Daemon{Config: &cfg}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Shutdown)
+	s, err := d.g.(*guerrilla).findServer(iface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := s.getListener().Addr().String()
+	check := func(want string) {
+		t.Helper()
+		conn, _, got, err := greeting(t, addr)
+		_ = conn.Close()
+		if err != nil || got != want {
+			t.Fatalf("greeting = %q, %v, want %q", got, err, want)
+		}
+	}
+	check("220 mail.example.org")
+	if err := d.ReloadConfig(config("100% ready")); err != nil {
+		t.Fatal(err)
+	}
+	check("220 mail.example.org 100% ready")
+	if err := d.ReloadConfig(config("ready\r\n250 OK")); err == nil {
+		t.Fatal("accepted a multiline banner")
+	}
+	check("220 mail.example.org 100% ready")
+	if err := d.ReloadConfig(config("")); err != nil {
+		t.Fatal(err)
+	}
+	check("220 mail.example.org")
+}
+
 // with a backend config
 func TestSMTPCustomBackend(t *testing.T) {
 	cfg := &AppConfig{LogFile: log.OutputOff.String()}

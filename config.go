@@ -41,11 +41,14 @@ type ServerConfig struct {
 	// LogFile is where the logs go. Use path to file, or "stderr", "stdout" or "off".
 	// defaults to AppConfig.Log file setting
 	LogFile string `json:"log_file,omitempty"`
-	// Hostname will be used in the server's reply to HELO/EHLO. If TLS enabled
+	// Hostname is used in the initial greeting and the reply to HELO/EHLO. If TLS enabled
 	// make sure that the Hostname matches the cert. Defaults to os.Hostname()
 	// Hostname will also be used to fill the 'Host' property when the "RCPT TO" address is
 	// addressed to just <postmaster>
 	Hostname string `json:"host_name"`
+	// SMTPBanner is the optional text after "220 <host_name>" in the initial
+	// greeting. By default the greeting ends after the hostname.
+	SMTPBanner string `json:"smtp_banner,omitempty"`
 	// Listen interface specified in <ip>:<port> - defaults to 127.0.0.1:2525
 	ListenInterface string `json:"listen_interface"`
 	// MaxSize is the maximum size of an email that will be accepted for delivery.
@@ -509,9 +512,30 @@ func (sc *ServerConfig) loadTlsKeyTimestamps() error {
 	return nil
 }
 
+// smtpGreeting returns the initial reply without the CRLF added by sendResponse.
+func (sc *ServerConfig) smtpGreeting() string {
+	if sc.SMTPBanner == "" {
+		return "220 " + sc.Hostname
+	}
+	return "220 " + sc.Hostname + " " + sc.SMTPBanner
+}
+
 // Validate validates the server's configuration.
 func (sc *ServerConfig) Validate() error {
 	var errs Errors
+
+	// RFC 5321 sections 4.2 and 4.5.3.1.5. Check the whole line so neither
+	// the hostname nor the banner can introduce another SMTP reply.
+	greeting := sc.smtpGreeting()
+	for _, c := range greeting {
+		if c != '\t' && (c < ' ' || c > '~') {
+			errs = append(errs, fmt.Errorf("host_name and smtp_banner for [%s] must contain only printable ASCII or tabs", sc.ListenInterface))
+			break
+		}
+	}
+	if len(greeting)+len("\r\n") > 512 {
+		errs = append(errs, fmt.Errorf("host_name and smtp_banner for [%s] make the SMTP greeting exceed 512 bytes including CRLF", sc.ListenInterface))
+	}
 
 	if (sc.TLS.StartTLSOn || sc.TLS.AlwaysOn) && sc.IsEnabled {
 		if sc.TLS.PublicKeyFile == "" {

@@ -104,6 +104,7 @@ var configJson = `
         {
             "is_enabled" : true,
             "host_name":"mail.guerrillamail.com",
+            "smtp_banner":"ESMTP ready",
             "max_size":1000001,
             "timeout":180,
             "listen_interface":"127.0.0.1:4654",
@@ -255,11 +256,8 @@ func TestGreeting(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 			t.FailNow()
-		} else {
-			expected := "220 mail.guerrillamail.com SMTP Guerrilla"
-			if strings.Index(greeting, expected) != 0 {
-				t.Error("Server[1] did not have the expected greeting prefix", expected)
-			}
+		} else if want := "220 mail.guerrillamail.com\r\n"; greeting != want {
+			t.Errorf("default greeting = %q, want %q", greeting, want)
 		}
 		_ = conn.Close()
 
@@ -282,11 +280,8 @@ func TestGreeting(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 			t.FailNow()
-		} else {
-			expected := "220 mail.guerrillamail.com SMTP Guerrilla"
-			if strings.Index(greeting, expected) != 0 {
-				t.Error("Server[2] (TLS) did not have the expected greeting prefix", expected)
-			}
+		} else if want := "220 mail.guerrillamail.com ESMTP ready\r\n"; greeting != want {
+			t.Errorf("custom TLS greeting = %q, want %q", greeting, want)
 		}
 		_ = conn.Close()
 
