@@ -16,6 +16,12 @@ import (
 // and the session, its goroutine and its slot in the pool were held for as long
 // as the processor took - forever, if it never returned.
 func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
+	t.Run("DATA", func(t *testing.T) { testSlowSave(t, false) })
+	t.Run("BDAT", func(t *testing.T) { testSlowSave(t, true) })
+}
+
+func testSlowSave(t *testing.T, bdat bool) {
+	t.Helper()
 	defer cleanTestArtifacts(t)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -29,7 +35,7 @@ func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
 				if task == backends.TaskSaveMail {
 					entered <- struct{}{}
 					<-release
-					m := capturedMail{from: e.MailFrom.String(), data: e.Data.String()}
+					m := capturedMail{from: e.MailFrom.String(), data: e.Data.String(), binaryMIME: e.BinaryMIME}
 					for i := range e.RcptTo {
 						m.rcpt = append(m.rcpt, e.RcptTo[i].String())
 					}
@@ -40,6 +46,7 @@ func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
 		}
 	})
 	sc := getMockServerConfig()
+	sc.EnableBinaryMIME = bdat
 	w, r, wg, _ := captureSessionWith(t, sc, backends.BackendConfig{
 		"save_process":      "TestSlowSave",
 		"save_workers_size": 1,
@@ -49,14 +56,29 @@ func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
 	// backend is shut down
 	t.Cleanup(letGo)
 
-	expectReply(t, w, r, "HELO client.example.net", "250")
-	expectReply(t, w, r, "MAIL FROM:<first@example.net>", "250")
+	if bdat {
+		expectTransferExtensions(t, w, r, true)
+		expectReply(t, w, r, "MAIL FROM:<first@example.net> BODY=BINARYMIME", "250")
+	} else {
+		expectReply(t, w, r, "HELO client.example.net", "250")
+		expectReply(t, w, r, "MAIL FROM:<first@example.net>", "250")
+	}
 	expectReply(t, w, r, "RCPT TO:<a@test.com>", "250")
-	expectReply(t, w, r, "DATA", "354")
 	// The processor never returns while the test holds it. The answer has to
 	// arrive anyway, and it has to be a transient one: the sender is to try
 	// again, the message may yet be saved.
-	expectReply(t, w, r, "Subject: slow\r\n\r\nbody\r\n.", "451 4.3.0 Error: transaction timeout")
+	const payload = "Subject: slow\r\n\r\nbody\r\n"
+	const timeout = "451 4.3.0 Error: transaction timeout"
+	want := "Subject: slow\n\nbody\n"
+	if bdat {
+		want = binaryMessage()
+		expectRawReplies(t, w, r, bdatFrame(want, false)+"BDAT 0 LAST\r\n", "250", timeout)
+		expectReply(t, w, r, "MAIL FROM:<>", "503")
+		expectReply(t, w, r, "RSET", "250")
+	} else {
+		expectReply(t, w, r, "DATA", "354")
+		expectReply(t, w, r, payload+".", timeout)
+	}
 	waitFor(t, entered, "the worker to reach the processor")
 
 	// the session goes on with an envelope of its own, the worker keeps the old one
@@ -73,7 +95,7 @@ func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
 	if m.from != "first@example.net" || len(m.rcpt) != 1 || m.rcpt[0] != "a@test.com" {
 		t.Errorf("the envelope was changed under the processor: from %q, to %v", m.from, m.rcpt)
 	}
-	if m.data != "Subject: slow\n\nbody\n" {
+	if m.data != want || m.binaryMIME != bdat {
 		t.Errorf("the message was changed under the processor: %q", m.data)
 	}
 }
@@ -83,6 +105,12 @@ func TestSlowSaveDoesNotHoldTheSession(t *testing.T) {
 // recipient back out from under it - it goes on with a copy of the transaction,
 // without the recipient that could not be validated.
 func TestSlowRcptValidationDoesNotHoldTheSession(t *testing.T) {
+	t.Run("DATA", func(t *testing.T) { testSlowRcpt(t, false) })
+	t.Run("BINARYMIME", func(t *testing.T) { testSlowRcpt(t, true) })
+}
+
+func testSlowRcpt(t *testing.T, binary bool) {
+	t.Helper()
 	defer cleanTestArtifacts(t)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -107,6 +135,7 @@ func TestSlowRcptValidationDoesNotHoldTheSession(t *testing.T) {
 		}
 	})
 	sc := getMockServerConfig()
+	sc.EnableBinaryMIME = binary
 	w, r, wg, mails := captureSessionWith(t, sc, backends.BackendConfig{
 		"save_process":     "TestCapture",
 		"validate_process": "TestSlowValidate",
@@ -116,8 +145,13 @@ func TestSlowRcptValidationDoesNotHoldTheSession(t *testing.T) {
 	})
 	t.Cleanup(letGo)
 
-	expectReply(t, w, r, "HELO client.example.net", "250")
-	expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
+	if binary {
+		expectTransferExtensions(t, w, r, true)
+		expectReply(t, w, r, "MAIL FROM:<sender@example.net> BODY=BINARYMIME", "250")
+	} else {
+		expectReply(t, w, r, "HELO client.example.net", "250")
+		expectReply(t, w, r, "MAIL FROM:<sender@example.net>", "250")
+	}
 	expectReply(t, w, r, "RCPT TO:<ok@test.com>", "250")
 	// the validator never returns while the test holds it
 	expectReply(t, w, r, "RCPT TO:<slow@test.com>", "451 4.3.0 Error: could not validate the recipient: storage timeout")
@@ -126,14 +160,21 @@ func TestSlowRcptValidationDoesNotHoldTheSession(t *testing.T) {
 	// The transaction is still there, without the recipient that timed out. The
 	// second MAIL would be a new transaction if the sender had been lost.
 	expectReply(t, w, r, "MAIL FROM:<other@example.net>", "503 5.5.1 Error: nested MAIL command")
-	expectReply(t, w, r, "DATA", "354")
-	expectReply(t, w, r, "Subject: on time\r\n\r\nbody\r\n.", "250 2.0.0 OK: queued as")
+	if binary {
+		expectRawReplies(t, w, r, bdatFrame(binaryMessage(), true), "250 2.0.0 OK: queued as")
+	} else {
+		expectReply(t, w, r, "DATA", "354")
+		expectReply(t, w, r, "Subject: on time\r\n\r\nbody\r\n.", "250 2.0.0 OK: queued as")
+	}
 	expectReply(t, w, r, "QUIT", "221")
 	waitFor(t, sessionEnd(wg), "the session to end while the validator is still busy")
 
 	got := mails()
 	if len(got) != 1 {
 		t.Fatalf("expected 1 message, the backend got %+v", got)
+	}
+	if got[0].binaryMIME != binary || (binary && got[0].data != binaryMessage()) {
+		t.Error("the replacement envelope lost the negotiated body mode or data")
 	}
 	if got[0].from != "sender@example.net" || len(got[0].rcpt) != 1 || got[0].rcpt[0] != "ok@test.com" {
 		t.Errorf("expected the message from sender@example.net to ok@test.com only, got from %q to %v", got[0].from, got[0].rcpt)

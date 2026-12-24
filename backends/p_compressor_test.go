@@ -255,7 +255,12 @@ func TestGuerrillaRedisDBFallsBackToSQLWithTheWholeEmail(t *testing.T) {
 		e := mail.NewEnvelope("192.0.2.1", uint64(i+1))
 		e.MailFrom = mail.Address{User: "sender", Host: "example.org"}
 		e.PushRcpt(mail.Address{User: fmt.Sprintf("user%d", i), Host: "example.com"})
-		e.Data.WriteString(testEmailData)
+		if i == 0 {
+			e.BinaryMIME = true
+			e.Data.WriteString(binaryMailData())
+		} else {
+			e.Data.WriteString(testEmailData)
+		}
 		if res := g.Process(e, TaskSaveMail); res.Code() != 250 {
 			t.Fatalf("message %d was not saved, the processor said: %s", i+1, res)
 		}
@@ -275,9 +280,17 @@ func TestGuerrillaRedisDBFallsBackToSQLWithTheWholeEmail(t *testing.T) {
 		if body, _ := args[row*10+3].(string); body != "gzencode" {
 			t.Fatalf("row %d: expected the email to be stored in SQL (gzencode), the body column says %v", row+1, args[row*10+3])
 		}
+		want := testEmailData
 		stored, _ := args[row*10+4].(string)
+		if row == 0 {
+			b, ok := args[4].([]byte)
+			if !ok {
+				t.Fatalf("expected a binary SQL fallback, got %T", args[4])
+			}
+			want, stored = binaryMailData(), string(b)
+		}
 		got := inflate(t, stored)
-		if !strings.HasPrefix(got, "Delivered-To: ") || !strings.HasSuffix(got, testEmailData) {
+		if !strings.HasPrefix(got, "Delivered-To: ") || !strings.HasSuffix(got, want) {
 			t.Fatalf("row %d: expected the delivery header followed by the whole email, got %q", row+1, got)
 		}
 	}

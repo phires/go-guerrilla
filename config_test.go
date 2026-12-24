@@ -18,7 +18,7 @@ var configJsonA = `
     "log_file" : "./tests/testlog",
     "log_level" : "debug",
     "pid_file" : "tests/go-guerrilla.pid",
-    "allowed_hosts": ["spam4.me","grr.la"],
+    "allowed_hosts": ["alias.example","inbox.example"],
     "backend_config" :
         {
             "log_received_mails" : true
@@ -26,7 +26,7 @@ var configJsonA = `
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2526",
@@ -40,14 +40,14 @@ var configJsonA = `
         },
         {
             "is_enabled" : true,
-            "host_name":"mail2.guerrillamail.com",
+            "host_name":"mail2.example.com",
             "max_size":1000001,
             "timeout":180,
             "listen_interface":"127.0.0.1:2527",
 			"max_clients":1,
 			"tls" : {
- 				"private_key_file":"./tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"./tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"./tests/mail2.example.com.key.pem",
+				"public_key_file":"./tests/mail2.example.com.cert.pem",
 				"tls_always_on":false,
             	"start_tls_on":true
 			}
@@ -95,7 +95,7 @@ var configJsonB = `
     "log_file" : "./tests/testlog",
     "log_level" : "debug",
     "pid_file" : "tests/different-go-guerrilla.pid",
-    "allowed_hosts": ["spam4.me","grr.la","newhost.com"],
+    "allowed_hosts": ["alias.example","inbox.example","newhost.com"],
     "backend_config" :
         {
             "log_received_mails" : true
@@ -103,29 +103,29 @@ var configJsonB = `
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":161,
             "listen_interface":"127.0.0.1:2526",
             "max_clients": 3,
 			"tls" : {
- 				"private_key_file":"./tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file": "./tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"./tests/mail2.example.com.key.pem",
+				"public_key_file": "./tests/mail2.example.com.cert.pem",
 				"start_tls_on":false,
             	"tls_always_on":true
 			}
         },
         {
             "is_enabled" : true,
-            "host_name":"mail2.guerrillamail.com",
+            "host_name":"mail2.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2527",
             "log_file" : "./tests/testlog",
             "max_clients": 2,
 			"tls" : {
-				"private_key_file":"./tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file": "./tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"./tests/mail2.example.com.key.pem",
+				"public_key_file": "./tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -133,7 +133,7 @@ var configJsonB = `
 
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size":1000001,
             "timeout":180,
             "listen_interface":"127.0.0.1:4654",
@@ -171,7 +171,7 @@ var configJsonC = `
     "log_file" : "./tests/testlog",
     "log_level" : "debug",
     "pid_file" : "tests/go-guerrilla.pid",
-    "allowed_hosts": ["spam4.me","grr.la"],
+    "allowed_hosts": ["alias.example","inbox.example"],
     "backend_config" :
         {
             "log_received_mails" : true
@@ -179,7 +179,7 @@ var configJsonC = `
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2526",
@@ -193,7 +193,7 @@ var configJsonC = `
         },
         {
             "is_enabled" : false,
-            "host_name":"mail2.guerrillamail.com",
+            "host_name":"mail2.example.com",
             "max_size":1000001,
             "timeout":180,
             "listen_interface":"127.0.0.1:2527",
@@ -210,14 +210,14 @@ var configJsonC = `
 `
 
 func TestConfigLoad(t *testing.T) {
-	if err := testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
+	if err := testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
 		t.Error(err)
 	}
 	defer func() {
-		if err := deleteIfExists("../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
+		if err := deleteIfExists("./tests/mail2.example.com.cert.pem"); err != nil {
 			t.Error(err)
 		}
-		if err := deleteIfExists("../tests/mail2.guerrillamail.com.key.pem"); err != nil {
+		if err := deleteIfExists("./tests/mail2.example.com.key.pem"); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -276,6 +276,22 @@ func TestSMTPBannerValidation(t *testing.T) {
 	}
 }
 
+func TestBinaryMIMEConfig(t *testing.T) {
+	var cfg AppConfig
+	if err := cfg.Load([]byte(`{"servers":[
+		{"listen_interface":"127.0.0.1:2525"},
+		{"listen_interface":"127.0.0.1:2526","enable_binarymime":true},
+		{"listen_interface":"127.0.0.1:2527","enable_binarymime":false}
+	]}`)); err != nil {
+		t.Fatal(err)
+	}
+	for i, sc := range cfg.Servers {
+		if sc.EnableBinaryMIME != (i == 1) {
+			t.Errorf("unexpected enable_binarymime on %s: %t", sc.ListenInterface, sc.EnableBinaryMIME)
+		}
+	}
+}
+
 // Test the sample config to make sure a valid one is given!
 func TestSampleConfig(t *testing.T) {
 	fileName := "goguerrilla.conf.sample"
@@ -295,14 +311,14 @@ func TestSampleConfig(t *testing.T) {
 
 // make sure that we get all the config change events
 func TestConfigChangeEvents(t *testing.T) {
-	if err := testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
+	if err := testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
 		t.Error(err)
 	}
 	defer func() {
-		if err := deleteIfExists("../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
+		if err := deleteIfExists("./tests/mail2.example.com.cert.pem"); err != nil {
 			t.Error(err)
 		}
-		if err := deleteIfExists("../tests/mail2.guerrillamail.com.key.pem"); err != nil {
+		if err := deleteIfExists("./tests/mail2.example.com.key.pem"); err != nil {
 			t.Error(err)
 		}
 	}()

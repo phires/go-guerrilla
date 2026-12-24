@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -146,6 +147,7 @@ var (
 	cmdNOOP     command = []byte("NOOP")
 	cmdQUIT     command = []byte("QUIT")
 	cmdDATA     command = []byte("DATA")
+	cmdBDAT     command = []byte("BDAT")
 	cmdSTARTTLS command = []byte("STARTTLS")
 	// PROXY isn't part of the SMTP protocol; instead, it encapsulates the SMTP conversation.
 	// The conversation is prefixed with a header that always starts with []byte("PROXY "),
@@ -681,23 +683,26 @@ const commandSuffix = "\r\n"
 // Reads from the client until a \n terminator is encountered,
 // or until a timeout occurs.
 //
-// Removes the trailing \n and and any preceding \r.
+// Removes the line ending and reports whether it was CRLF. BDAT needs
+// an unambiguous boundary between its command line and the first octet.
 //
 // Note that the returned slice is only valid until the next
 // read. Callers are responsible for copying the data if it must
 // persist between reads.
-func (s *server) readCommand(client *client) ([]byte, error) {
-	//var input string
-	var err error
-	var bs []byte
-	// In command state, stop reading at line breaks
-	bs, err = s.readSlice(client, '\n')
+func (s *server) readCommand(client *client) ([]byte, bool, error) {
+	bs, err := s.readSlice(client, '\n')
 	if err != nil {
-		return bs, err
-	} else if bytes.HasSuffix(bs, []byte(commandSuffix)) {
-		return bs[:len(bs)-2], err
+		return bs, false, err
 	}
-	return bs[:len(bs)-1], err
+	// setLimit only counts reads below the buffer. A pipelined command
+	// can already be partly buffered when that limit is set.
+	if len(bs) > CommandLineMaxLength {
+		return nil, false, ErrLineLimitExceeded
+	}
+	if bytes.HasSuffix(bs, []byte(commandSuffix)) {
+		return bs[:len(bs)-2], true, nil
+	}
+	return bs[:len(bs)-1], false, nil
 }
 
 // Reads from the client until delim is encountered. The delimiter
@@ -751,6 +756,10 @@ func (s *server) handleClient(client *client) {
 	// Extended feature advertisements
 	messageSize := fmt.Sprintf("250-SIZE %d\r\n", sc.MaxSize)
 	pipelining := "250-PIPELINING\r\n"
+	chunking := "250-CHUNKING\r\n"
+	if sc.EnableBinaryMIME {
+		chunking += "250-BINARYMIME\r\n"
+	}
 	advertiseTLS := "250-STARTTLS\r\n"
 	advertiseEnhancedStatusCodes := "250-ENHANCEDSTATUSCODES\r\n"
 	// The last line doesn't need \r\n since string will be printed as a new line.
@@ -891,7 +900,7 @@ func (s *server) handleClient(client *client) {
 
 		case ClientCmd:
 			client.bufin.setLimit(CommandLineMaxLength)
-			input, err := s.readCommand(client)
+			input, crlf, err := s.readCommand(client)
 			s.log().Debugf("Client sent: %s", input)
 			if err == io.EOF {
 				s.log().WithError(err).Warnf("Client closed the connection: %s", client.RemoteIP)
@@ -908,17 +917,28 @@ func (s *server) handleClient(client *client) {
 				client.kill()
 				break
 			}
-			if s.isShuttingDown() {
-				client.state = ClientShutdown
-				continue
-			}
-
 			cmdLen := len(input)
 			if cmdLen > CommandVerbMaxLength {
 				cmdLen = CommandVerbMaxLength
 			}
 			cmd := bytes.ToUpper(input[:cmdLen])
 			switch {
+			// Even a refused BDAT has a payload. Consume it before looking
+			// for RSET or any other command in a pipelined group.
+			case cmdBDAT.match(cmd):
+				s.handleBDAT(client, input[len(cmdBDAT):], crlf, sc.MaxSize)
+
+			case s.isShuttingDown():
+				client.state = ClientShutdown
+				continue
+
+			case client.bdat == bdatFailed && !bytes.Equal(cmd, cmdRSET) && !bytes.Equal(cmd, cmdQUIT):
+				client.sendResponse(r.FailBDATSequence)
+
+			case client.bdat == bdatReceiving && (cmdRCPT.match(cmd) || cmdMAIL.match(cmd) || cmdSTARTTLS.match(cmd)):
+				client.bdat = bdatFailed
+				client.sendResponse(r.FailBDATSequence)
+
 			case cmdHELO.match(cmd):
 				client.countJunk()
 				if h, err := client.parser.Helo(input[4:]); err == nil {
@@ -928,6 +948,7 @@ func (s *server) handleClient(client *client) {
 					client.sendResponse(r.FailSyntaxError)
 					break
 				}
+				client.ESMTP = false
 				client.resetTransaction()
 				client.sendResponse(helo)
 
@@ -946,6 +967,7 @@ func (s *server) handleClient(client *client) {
 				client.sendResponse(ehlo,
 					messageSize,
 					pipelining,
+					chunking,
 					advertiseTLS,
 					advertiseEnhancedStatusCodes,
 					help)
@@ -997,12 +1019,19 @@ func (s *server) handleClient(client *client) {
 					client.sendResponse(r.FailNestedMailCmd)
 					break
 				}
-				client.MailFrom, err = client.parsePath(input[10:], client.parser.MailFrom)
+				from, err := client.parsePath(input[10:], client.parser.MailFrom)
 				if err != nil {
 					s.log().WithError(err).Error("MAIL parse error", "["+string(input[10:])+"]")
 					client.sendResponse(err)
 					break
 				}
+				binary, failure := mailBody(from.PathParams, client.ESMTP && sc.EnableBinaryMIME)
+				if failure != nil {
+					client.sendResponse(failure)
+					break
+				}
+				client.MailFrom = from
+				client.BinaryMIME = binary
 				client.sendResponse(r.SuccessMailCmd)
 
 			case cmdRCPT.match(cmd):
@@ -1020,6 +1049,11 @@ func (s *server) handleClient(client *client) {
 				if err != nil {
 					s.log().WithError(err).Error("RCPT parse error", "["+string(input[8:])+"]")
 					client.sendResponse(err.Error())
+					break
+				}
+				// BODY selects the transfer mode for the whole message at MAIL FROM.
+				if slices.ContainsFunc(to.PathParams, func(p []string) bool { return strings.EqualFold(p[0], "BODY") }) {
+					client.sendResponse(r.FailBodyUnsupported)
 					break
 				}
 				s.defaultHost(&to)
@@ -1063,6 +1097,13 @@ func (s *server) handleClient(client *client) {
 				client.kill()
 
 			case cmdDATA.match(cmd):
+				// RFC 3030 sections 2 and 3: either a previous chunk or
+				// BODY=BINARYMIME rules out DATA, even before the first BDAT.
+				if client.bdat == bdatReceiving || client.BinaryMIME {
+					client.bdat = bdatFailed
+					client.sendResponse(r.FailBDATSequence)
+					break
+				}
 				if len(client.RcptTo) == 0 {
 					client.sendResponse(r.FailNoRecipientsDataCmd)
 					break
@@ -1119,8 +1160,7 @@ func (s *server) handleClient(client *client) {
 					// A permanent failure: the message will be just as big the next time.
 					// This used to fall through to the 451 below, which made the sender
 					// upload the whole message again on every retry.
-					client.sendResponse(r.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error(),
-						fmt.Sprintf(" (%d)", sc.MaxSize))
+					client.sendSizeExceeded(sc.MaxSize)
 					client.kill()
 				} else {
 					client.sendResponse(r.FailReadErrorDataCmd, " ", err.Error())
@@ -1131,29 +1171,7 @@ func (s *server) handleClient(client *client) {
 				break
 			}
 
-			// what belongs to the connection, the transaction ends here either way
-			state := client.sessionState()
-			state.mailFrom, state.rcptTo = mail.Address{}, nil
-			res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
-			if res.Code() < 300 {
-				client.messagesSent++
-				// a client that delivers mail starts over with a clean record
-				client.failures = 0
-				client.junk = 0
-			}
-			client.sendResponse(res)
-			client.state = ClientCmd
-			if s.isShuttingDown() {
-				client.state = ClientShutdown
-			}
-			if client.envelopeBusy() {
-				// The backend timed out and a worker is still saving the message.
-				// Waiting for it here would keep the reply from the client, and the
-				// session busy for as long as the worker takes.
-				client.detachEnvelope(state)
-			} else {
-				client.resetTransaction()
-			}
+			s.finishMessage(client)
 
 		case ClientStartTLS:
 			if !client.TLS && sc.TLS.StartTLSOn {
@@ -1162,6 +1180,7 @@ func (s *server) handleClient(client *client) {
 					s.mainlog().Error("Failed to load *tls.Config")
 				} else if err := client.upgradeToTLS(tlsConfig); err == nil {
 					advertiseTLS = ""
+					client.ESMTP = false
 					client.resetTransaction()
 				} else {
 					s.log().WithError(err).Warnf("[%s] Failed TLS handshake", client.RemoteIP)
@@ -1201,6 +1220,36 @@ func (s *server) handleClient(client *client) {
 		}
 
 	}
+}
+
+// finishMessage submits a complete DATA or BDAT message once, sends the
+// backend reply and releases the transaction. A failed BDAT also needs RSET.
+func (s *server) finishMessage(client *client) bool {
+	// what belongs to the connection, the transaction ends here either way
+	state := client.sessionState()
+	state.mailFrom, state.rcptTo, state.binaryMIME = mail.Address{}, nil, false
+	res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
+	success := res.Code() < 300
+	if success {
+		client.messagesSent++
+		// a client that delivers mail starts over with a clean record
+		client.failures = 0
+		client.junk = 0
+	}
+	client.sendResponse(res)
+	client.state = ClientCmd
+	if s.isShuttingDown() {
+		client.state = ClientShutdown
+	}
+	if client.envelopeBusy() {
+		// The backend timed out and a worker is still saving the message.
+		// Waiting for it here would keep the reply from the client, and the
+		// session busy for as long as the worker takes.
+		client.detachEnvelope(state)
+	} else {
+		client.resetTransaction()
+	}
+	return success
 }
 
 func (s *server) log() log.Logger {

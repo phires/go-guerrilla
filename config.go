@@ -54,6 +54,10 @@ type ServerConfig struct {
 	// MaxSize is the maximum size of an email that will be accepted for delivery.
 	// Defaults to 10 Mebibytes
 	MaxSize int64 `json:"max_size"`
+	// EnableBinaryMIME advertises BINARYMIME and accepts BODY=BINARYMIME.
+	// Enable only when all processors and storage preserve arbitrary bytes.
+	// CHUNKING is available independently.
+	EnableBinaryMIME bool `json:"enable_binarymime,omitempty"`
 	// Timeout specifies the connection timeout in seconds. Defaults to 30
 	Timeout int `json:"timeout"`
 	// MaxClients controls how many maximum clients we can handle at once.

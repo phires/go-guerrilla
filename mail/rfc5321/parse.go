@@ -29,6 +29,9 @@ const (
 
 var atExpected = errors.New("@ expected as part of mailbox")
 
+// ErrPathTooLong excludes ESMTP parameters from the path length limit.
+var ErrPathTooLong = errors.New("path too long")
+
 // Parse Email Addresses according to https://tools.ietf.org/html/rfc5321
 type Parser struct {
 	accept          bytes.Buffer
@@ -96,6 +99,7 @@ func (s *Parser) reversePath() (err error) {
 		s.next() // tolerate a space at the front
 	}
 	if i := bytes.Index(s.buf[s.pos+1:], []byte{'<', '>'}); i == 0 {
+		s.next() // leave the parser just before '>' as path() does
 		s.NullPath = true
 		return nil
 	}
@@ -120,44 +124,49 @@ func (s *Parser) forwardPath() (err error) {
 	return err // it may return atExpected
 }
 
-//MailFrom accepts the following syntax: Reverse-path [SP Mail-parameters] CRLF
+// MailFrom accepts the following syntax: Reverse-path [SP Mail-parameters] CRLF
 func (s *Parser) MailFrom(input []byte) (err error) {
 	s.set(input)
 	if err := s.reversePath(); err != nil {
 		return err
 	}
-	s.next()
-	if p := s.next(); p == ' ' {
-		// parse Rcpt-parameters
-		// The optional <mail-parameters> are associated with negotiated SMTP
-		//  service extensions
-		if tup, err := s.parameters(); err != nil {
-			return errors.New("param parse error")
-		} else if len(tup) > 0 {
-			s.PathParams = tup
-		}
-	}
-	return nil
+	return s.pathParameters()
 }
 
 const postmasterLocalPart = "postmaster"
 
-//RcptTo accepts the following syntax: ( "<Postmaster@" Domain ">" / "<Postmaster>" /
-//                  Forward-path ) [SP Rcpt-parameters] CRLF
+// RcptTo accepts the following syntax: ( "<Postmaster@" Domain ">" / "<Postmaster>" /
+//
+//	Forward-path ) [SP Rcpt-parameters] CRLF
 func (s *Parser) RcptTo(input []byte) (err error) {
 	s.set(input)
 	if err := s.forwardPath(); err != nil {
 		return err
 	}
-	s.next()
-	if p := s.next(); p == ' ' {
-		// parse Rcpt-parameters
-		if tup, err := s.parameters(); err != nil {
-			return errors.New("param parse error")
-		} else if len(tup) > 0 {
-			s.PathParams = tup
-		}
+	return s.pathParameters()
+}
+
+func (s *Parser) pathParameters() error {
+	// A bare <Postmaster> has already consumed the closing bracket.
+	if s.ch != '>' && s.next() != '>' {
+		return errors.New("missing closing >")
 	}
+	// Measure through the closing bracket, before BODY, SIZE, etc.
+	path := bytes.TrimPrefix(s.buf[:s.pos+1], []byte(" "))
+	if len(path) > LimitPath {
+		return ErrPathTooLong
+	}
+	if s.pos+1 == len(s.buf) {
+		return nil
+	}
+	if s.next() != ' ' {
+		return errors.New("expected space before path parameters")
+	}
+	params, err := s.parameters()
+	if err != nil {
+		return err
+	}
+	s.PathParams = params
 	return nil
 }
 
@@ -170,8 +179,11 @@ func (s *Parser) parameters() ([][]string, error) {
 		} else {
 			params = append(params, result)
 		}
-		if p := s.next(); p != ' ' {
+		if s.pos+1 == len(s.buf) {
 			return params, nil
+		}
+		if s.next() != ' ' {
+			return nil, errors.New("expected space between parameters")
 		}
 	}
 }
@@ -187,64 +199,32 @@ func isESMTPValue(c byte) bool {
 // esmtp-param    = esmtp-keyword ["=" esmtp-value]
 // esmtp-keyword  = (ALPHA / DIGIT) *(ALPHA / DIGIT / "-")
 // esmtp-value    = 1*(%d33-60 / %d62-126)
-func (s *Parser) param() (result []string, err error) {
-	state := 0
-	var key, value string
-	defer func() {
-		result = append(result, key, value)
-		s.accept.Reset()
-	}()
-	for c := s.next(); ; c = s.next() {
-		switch state {
-		case 0:
-			// first char must be let-dig
-			if !isLetDig(c) {
-				return result, errors.New("parse error")
-			}
-			// accept
-			s.accept.WriteByte(c)
-			state = 1
-		case 1:
-			// *(ALPHA / DIGIT / "-")
-			if !isLetDig(c) {
-				if c == '=' {
-					key = s.accept.String()
-					s.accept.Reset()
-					state = 2
-					continue
-				} else if c == '-' {
-					// cannot have - at the end of a keyword
-					if p := s.peek(); !isLetDig(p) && p != '-' {
-						return result, errors.New("parse error")
-					}
-					s.accept.WriteByte(c)
-					continue
-
-				}
-				key = s.accept.String()
-				return result, nil
-			}
-			s.accept.WriteByte(c)
-		case 2:
-			// start of value, must match at least 1
-			if !isESMTPValue(c) {
-				return result, errors.New("parse error")
-			}
-			s.accept.WriteByte(c)
-			if !isESMTPValue(s.peek()) {
-				value = s.accept.String()
-				return result, nil
-			}
-			state = 3
-		case 3:
-			// 1*(%d33-60 / %d62-126)
-			s.accept.WriteByte(c)
-			if !isESMTPValue(s.peek()) {
-				value = s.accept.String()
-				return result, nil
-			}
-		}
+func (s *Parser) param() ([]string, error) {
+	// Leave the separator to parameters() for both flags and key=value
+	// pairs. Otherwise a flag before BODY can hide the transfer mode.
+	start := s.pos + 1
+	if !isLetDig(s.next()) {
+		return nil, errors.New("invalid parameter name")
 	}
+	for isLetDig(s.peek()) || s.peek() == '-' {
+		s.next()
+	}
+	if s.ch == '-' {
+		return nil, errors.New("invalid parameter name")
+	}
+	key := string(s.buf[start : s.pos+1])
+	if s.peek() != '=' {
+		return []string{key, ""}, nil
+	}
+	s.next()
+	start = s.pos + 1
+	for isESMTPValue(s.peek()) {
+		s.next()
+	}
+	if s.pos < start {
+		return nil, errors.New("missing parameter value")
+	}
+	return []string{key, string(s.buf[start : s.pos+1])}, nil
 }
 
 // "<" [ A-d-l ":" ] Mailbox ">"
@@ -363,8 +343,9 @@ func (s *Parser) mailbox() error {
 }
 
 // "[" ( IPv4-address-literal /
-//                    IPv6-address-literal /
-//                    General-address-literal ) "]"
+//
+//	IPv6-address-literal /
+//	General-address-literal ) "]"
 func (s *Parser) addressLiteral() error {
 	ch := s.next()
 	if ch == '[' {
@@ -444,7 +425,7 @@ func (s *Parser) snum() error {
 	return errors.New("too many digits")
 }
 
-//IPv6:" IPv6-addr
+// IPv6:" IPv6-addr
 func (s *Parser) ipv6AddressLiteral() error {
 	var ip bytes.Buffer
 	for c := s.next(); ; c = s.next() {
@@ -537,7 +518,7 @@ func (s *Parser) QcontentSMTP() error {
 	}
 }
 
-//Dot-string     = Atom *("."  Atom)
+// Dot-string     = Atom *("."  Atom)
 func (s *Parser) dotString() error {
 	for {
 		if err := s.atom(); err != nil {
@@ -622,7 +603,7 @@ func isLetDig(c byte) bool {
 	return false
 }
 
-//ehlo = "EHLO" SP ( Domain / address-literal ) CRLF
+// ehlo = "EHLO" SP ( Domain / address-literal ) CRLF
 // Note: "HELO" is ignored here
 func (s *Parser) Ehlo(input []byte) (domain string, ip net.IP, err error) {
 	s.set(input)

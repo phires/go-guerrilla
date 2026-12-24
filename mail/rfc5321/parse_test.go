@@ -40,6 +40,29 @@ func TestParseParam(t *testing.T) {
 	}
 }
 
+func TestNullSenderParameters(t *testing.T) {
+	var s Parser
+	for _, path := range []string{"<>", " <>"} {
+		if err := s.MailFrom([]byte(path + " BODY=8BITMIME SIZE=42")); err != nil {
+			t.Fatal(err)
+		}
+		if !s.NullPath || len(s.PathParams) != 2 || s.PathParams[0][1] != "8BITMIME" || s.PathParams[1][1] != "42" {
+			t.Errorf("lost parameters with null sender %q: %v", path, s.PathParams)
+		}
+	}
+}
+
+func TestMailBodyAfterFlag(t *testing.T) {
+	var s Parser
+	if err := s.MailFrom([]byte("<sender@example.org> SMTPUTF8 BODY=BINARYMIME SIZE=42")); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.PathParams) != 3 || s.PathParams[0][1] != "" || s.PathParams[1][0] != "BODY" ||
+		s.PathParams[1][1] != "BINARYMIME" || s.PathParams[2][1] != "42" {
+		t.Errorf("lost parameters after a flag: %v", s.PathParams)
+	}
+}
+
 func TestParseRcptTo(t *testing.T) {
 	var s Parser
 	err := s.RcptTo([]byte("<Postmaster>"))

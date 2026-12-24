@@ -191,6 +191,15 @@ func (s *SQLProcessor) fillAddressFromHeader(e *mail.Envelope, headerKey string)
 	return ""
 }
 
+// Binary messages need a binary SQL parameter and a binary mail column.
+// Keep the existing string binding for other transactions.
+func compressedMailValue(e *mail.Envelope, compressed string) any {
+	if e.BinaryMIME {
+		return []byte(compressed)
+	}
+	return compressed
+}
+
 func SQL() Decorator {
 	var config *SQLProcessorConfig
 	var vals []interface{}
@@ -247,13 +256,15 @@ func SQL() Decorator {
 				// The `mail` column is the same for every recipient, get it once: with a
 				// compressor that is compressing the whole email, which there is no point
 				// in repeating for each of them.
-				var mailData string
+				var mailData any = ""
 				switch {
 				case body == "redis":
 					// data already saved in redis
 				case co != nil:
 					// use a compressor (automatically adds e.DeliveryHeader)
-					mailData = co.String()
+					mailData = compressedMailValue(e, co.String())
+				case e.BinaryMIME:
+					mailData = append([]byte(e.DeliveryHeader), e.Data.Bytes()...)
 				default:
 					mailData = e.String()
 				}

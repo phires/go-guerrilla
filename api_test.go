@@ -167,7 +167,7 @@ func TestSMTPLoadFile(t *testing.T) {
     "log_file" : "./tests/testlog",
     "log_level" : "debug",
     "pid_file" : "tests/go-guerrilla.pid",
-    "allowed_hosts": ["spam4.me","grr.la"],
+    "allowed_hosts": ["alias.example","inbox.example"],
     "backend_config" :
         {
             "log_received_mails" : true,
@@ -177,7 +177,7 @@ func TestSMTPLoadFile(t *testing.T) {
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2526",
@@ -197,7 +197,7 @@ func TestSMTPLoadFile(t *testing.T) {
     "log_file" : "./tests/testlog2",
     "log_level" : "debug",
     "pid_file" : "tests/go-guerrilla2.pid",
-    "allowed_hosts": ["spam4.me","grr.la"],
+    "allowed_hosts": ["alias.example","inbox.example"],
     "backend_config" :
         {
             "log_received_mails" : true,
@@ -207,7 +207,7 @@ func TestSMTPLoadFile(t *testing.T) {
     "servers" : [
         {
             "is_enabled" : true,
-            "host_name":"mail.guerrillamail.com",
+            "host_name":"mail.example.com",
             "max_size": 100017,
             "timeout":160,
             "listen_interface":"127.0.0.1:2526",
@@ -326,7 +326,7 @@ func TestReopenServerLog(t *testing.T) {
 		}
 	}()
 
-	cfg := &AppConfig{LogFile: "tests/testlog", LogLevel: log.DebugLevel.String(), AllowedHosts: []string{"grr.la"}}
+	cfg := &AppConfig{LogFile: "tests/testlog", LogLevel: log.DebugLevel.String(), AllowedHosts: []string{"inbox.example"}}
 	sc := ServerConfig{
 		ListenInterface: "127.0.0.1:2526",
 		IsEnabled:       true,
@@ -495,7 +495,7 @@ func TestSetAddProcessor(t *testing.T) {
 	}
 	cfg := &AppConfig{
 		LogFile:      "tests/testlog",
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		BackendConfig: backends.BackendConfig{
 			"save_process":     "HeadersParser|Debugger|FunkyLogger",
 			"validate_process": "FunkyLogger",
@@ -556,7 +556,7 @@ func talkToServer(address string) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(conn, "MAIL FROM:<test@example.com>r\r\n")
+	_, err = fmt.Fprint(conn, "MAIL FROM:<test@example.com>\r\n")
 	if err != nil {
 		return err
 	}
@@ -564,7 +564,7 @@ func talkToServer(address string) (err error) {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(conn, "RCPT TO:<test@grr.la>\r\n")
+	_, err = fmt.Fprint(conn, "RCPT TO:<test@inbox.example>\r\n")
 	if err != nil {
 		return err
 	}
@@ -619,7 +619,7 @@ func TestReloadConfig(t *testing.T) {
 	defer d.Shutdown()
 	cfg := AppConfig{
 		LogFile:      "tests/testlog",
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		BackendConfig: backends.BackendConfig{
 			"save_process":     "HeadersParser|Debugger|FunkyLogger",
 			"validate_process": "FunkyLogger",
@@ -647,7 +647,7 @@ func TestPubSubAPI(t *testing.T) {
 	cfg := AppConfig{
 		PidFile:      "tests/pidfilex.pid",
 		LogFile:      "tests/testlog",
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		BackendConfig: backends.BackendConfig{
 			"save_process":     "HeadersParser|Debugger|FunkyLogger",
 			"validate_process": "FunkyLogger",
@@ -788,7 +788,7 @@ func TestCustomBackendResult(t *testing.T) {
 	}
 	cfg := &AppConfig{
 		LogFile:      "tests/testlog",
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		BackendConfig: backends.BackendConfig{
 			"save_process":     "HeadersParser|Debugger|Custom",
 			"validate_process": "Custom",

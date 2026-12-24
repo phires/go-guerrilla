@@ -30,13 +30,7 @@ var configJsonA = `
     "log_file" : "../../tests/testlog",
     "log_level" : "debug",
     "pid_file" : "./pidfile.pid",
-    "allowed_hosts": [
-      "guerrillamail.com",
-      "guerrillamailblock.com",
-      "sharklasers.com",
-      "guerrillamail.net",
-      "guerrillamail.org"
-    ],
+    "allowed_hosts": ["example.com", "example.org"],
     "backend_config": {
     	"save_workers_size" : 1,
     	"save_process": "HeadersParser|Debugger",
@@ -52,8 +46,8 @@ var configJsonA = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -67,8 +61,8 @@ var configJsonA = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-				"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -83,13 +77,7 @@ var configJsonB = `
     "log_file" : "../../tests/testlog",
     "log_level" : "debug",
     "pid_file" : "./pidfile2.pid",
-    "allowed_hosts": [
-      "guerrillamail.com",
-      "guerrillamailblock.com",
-      "sharklasers.com",
-      "guerrillamail.net",
-      "guerrillamail.org"
-    ],
+    "allowed_hosts": ["example.com", "example.org"],
     "backend_config": {
     	"save_workers_size" : 1,
     	"save_process": "HeadersParser|Debugger",
@@ -105,8 +93,8 @@ var configJsonB = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
             	"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -121,26 +109,12 @@ var configJsonC = `
     "log_file" : "../../tests/testlog",
     "log_level" : "debug",
     "pid_file" : "./pidfile.pid",
-    "allowed_hosts": [
-      "guerrillamail.com",
-      "guerrillamailblock.com",
-      "sharklasers.com",
-      "guerrillamail.net",
-      "guerrillamail.org"
-    ],
-    "backend_config" :
-        {
-            "sql_driver": "mysql",
-            "sql_dsn": "root:ok@tcp(127.0.0.1:3306)/gmail_mail?readTimeout=10s&writeTimeout=10s",
-            "mail_table":"new_mail",
-            "redis_interface" : "127.0.0.1:6379",
-            "redis_expire_seconds" : 7200,
-            "save_workers_size" : 3,
-            "primary_mail_host":"sharklasers.com",
-            "save_workers_size" : 1,
-	    	"save_process": "HeadersParser|Debugger",
-	    	"log_received_mails": true
-        },
+    "allowed_hosts": ["example.com", "example.org"],
+    "backend_config": {
+        "save_workers_size": 1,
+        "save_process": "HeadersParser|Debugger",
+        "log_received_mails": true
+    },
     "servers" : [
         {
             "is_enabled" : true,
@@ -151,8 +125,8 @@ var configJsonC = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -166,8 +140,8 @@ var configJsonC = `
             "max_clients":200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":false,
             	"tls_always_on":true
 			}
@@ -182,13 +156,7 @@ var configJsonD = `
     "log_file" : "../../tests/testlog",
     "log_level" : "debug",
     "pid_file" : "./pidfile.pid",
-    "allowed_hosts": [
-      "guerrillamail.com",
-      "guerrillamailblock.com",
-      "sharklasers.com",
-      "guerrillamail.net",
-      "guerrillamail.org"
-    ],
+    "allowed_hosts": ["example.com", "example.org"],
     "backend_config": {
         "save_workers_size" : 1,
     	"save_process": "HeadersParser|Debugger",
@@ -204,8 +172,8 @@ var configJsonD = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -219,8 +187,8 @@ var configJsonD = `
             "max_clients":200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-				"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":false,
             	"tls_always_on":true
 			}
@@ -229,31 +197,24 @@ var configJsonD = `
 }
 `
 
-// adds 127.0.0.1:4655, a secure server
+// An unregistered SQL driver makes the backend reload fail without a network connection.
 var configJsonE = `
 {
     "log_file" : "../../tests/testlog",
     "log_level" : "debug",
     "pid_file" : "./pidfile2.pid",
-    "allowed_hosts": [
-      "guerrillamail.com",
-      "guerrillamailblock.com",
-      "sharklasers.com",
-      "guerrillamail.net",
-      "guerrillamail.org"
-    ],
+    "allowed_hosts": ["example.com", "example.org"],
     "backend_config" :
         {
-            "save_process_old": "HeadersParser|Debugger|Hasher|Header|Compressor|Redis|MySql",
             "save_process": "GuerrillaRedisDB",
             "log_received_mails" : true,
-            "sql_driver": "mysql",
-            "sql_dsn": "root:secret@tcp(127.0.0.1:3306)/gmail_mail?readTimeout=10s&writeTimeout=10s",
+            "sql_driver": "missing-test-driver",
+            "sql_dsn": "unused",
             "mail_table":"new_mail",
             "redis_interface" : "127.0.0.1:6379",
             "redis_expire_seconds" : 7200,
             "save_workers_size" : 3,
-            "primary_mail_host":"sharklasers.com"
+            "primary_mail_host":"example.com"
         },
     "servers" : [
         {
@@ -265,8 +226,8 @@ var configJsonE = `
             "max_clients": 200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":true,
             	"tls_always_on":false
 			}
@@ -280,8 +241,8 @@ var configJsonE = `
             "max_clients":200,
             "log_file" : "../../tests/testlog",
 			"tls" : {
-				"private_key_file":"../../tests/mail2.guerrillamail.com.key.pem",
-            	"public_key_file":"../../tests/mail2.guerrillamail.com.cert.pem",
+				"private_key_file":"../../tests/mail2.example.com.key.pem",
+				"public_key_file":"../../tests/mail2.example.com.cert.pem",
 				"start_tls_on":false,
             	"tls_always_on":true
 			}
@@ -453,18 +414,18 @@ func cleanTestArtifacts(t *testing.T) {
 		t.Error("could not delete ./pidfile2.pid", err)
 	}
 
-	if err := deleteIfExists("../../tests/mail.guerrillamail.com.cert.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail.guerrillamail.com.cert.pem", err)
+	if err := deleteIfExists("../../tests/mail.example.com.cert.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail.example.com.cert.pem", err)
 	}
-	if err := deleteIfExists("../../tests/mail.guerrillamail.com.key.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail.guerrillamail.com.key.pem", err)
+	if err := deleteIfExists("../../tests/mail.example.com.key.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail.example.com.key.pem", err)
 	}
 
-	if err := deleteIfExists("../../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail2.guerrillamail.com.cert.pem", err)
+	if err := deleteIfExists("../../tests/mail2.example.com.cert.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail2.example.com.cert.pem", err)
 	}
-	if err := deleteIfExists("../../tests/mail2.guerrillamail.com.key.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail2.guerrillamail.com.key.pem", err)
+	if err := deleteIfExists("../../tests/mail2.example.com.key.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail2.example.com.key.pem", err)
 	}
 
 }
@@ -473,7 +434,7 @@ func cleanTestArtifacts(t *testing.T) {
 func TestCmdConfigChangeEvents(t *testing.T) {
 	defer cleanTestArtifacts(t)
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -557,7 +518,7 @@ func TestCmdConfigChangeEvents(t *testing.T) {
 func TestServe(t *testing.T) {
 	defer cleanTestArtifacts(t)
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -632,7 +593,7 @@ func TestServe(t *testing.T) {
 // then connect to it & HELO.
 func TestServerAddEvent(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -714,7 +675,7 @@ func TestServerAddEvent(t *testing.T) {
 // then connect to 127.0.0.1:2228 & HELO.
 func TestServerStartEvent(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -794,7 +755,7 @@ func TestServerStartEvent(t *testing.T) {
 
 func TestServerStopEvent(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -896,11 +857,11 @@ func TestDebug(t *testing.T) {
 		t.Error("Could not connect to new server", conf.ListenInterface, err)
 	} else {
 		if result, err := test.Command(conn, buffin, "HELO"); err == nil {
-			expect := "250 mai1.guerrillamail.com Hello"
+			expect := "250 mail.example.com Hello"
 			if strings.Index(result, expect) != 0 {
 				t.Error("Expected", expect, "but got", result)
 			} else {
-				if result, err = test.Command(conn, buffin, "RCPT TO:<test@grr.la>"); err == nil {
+				if result, err = test.Command(conn, buffin, "RCPT TO:<test@inbox.example>"); err == nil {
 					expect := "250 2.1.5 OK"
 					if strings.Index(result, expect) != 0 {
 						t.Error("Expected:", expect, "but got:", result)
@@ -912,16 +873,10 @@ func TestDebug(t *testing.T) {
 	}
 }
 
-// Start with configJsonD.json,
-// then connect to 127.0.0.1:4655 & HELO & try RCPT TO with an invalid host [grr.la]
-// then change the config to enable add new host [grr.la] to allowed_hosts
-// then write the new config,
-// then SIGHUP (to reload config & trigger config update events),
-// connect to 127.0.0.1:4655 & HELO & try RCPT TO, grr.la should work
-
+// A recipient at inbox.example should be accepted only after the allowlist is reloaded.
 func TestAllowedHostsEvent(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -966,8 +921,8 @@ func TestAllowedHostsEvent(t *testing.T) {
 				if _, err = test.Command(conn, buffin, "MAIL FROM:<test@example.com>"); err != nil {
 					t.Error(err)
 				}
-				if result, err = test.Command(conn, buffin, "RCPT TO:<test@grr.la>"); err == nil {
-					expect := "454 4.1.1 Error: Relay access denied: grr.la"
+				if result, err = test.Command(conn, buffin, "RCPT TO:<test@inbox.example>"); err == nil {
+					expect := "454 4.1.1 Error: Relay access denied: inbox.example"
 					if strings.Index(result, expect) != 0 {
 						t.Error("Expected:", expect, "but got:", result)
 					}
@@ -980,7 +935,7 @@ func TestAllowedHostsEvent(t *testing.T) {
 	// now change the config by adding a host to allowed hosts
 
 	newConf := conf
-	newConf.AllowedHosts = append(newConf.AllowedHosts, "grr.la")
+	newConf.AllowedHosts = append(newConf.AllowedHosts, "inbox.example")
 	if jsonbytes, err := json.Marshal(newConf); err == nil {
 		if err = ioutil.WriteFile("configJsonD.json", jsonbytes, 0644); err != nil {
 			t.Error(err)
@@ -1009,7 +964,7 @@ func TestAllowedHostsEvent(t *testing.T) {
 				if _, err = test.Command(conn, buffin, "MAIL FROM:<test@example.com>"); err != nil {
 					t.Error(err)
 				}
-				if result, err = test.Command(conn, buffin, "RCPT TO:<test@grr.la>"); err == nil {
+				if result, err = test.Command(conn, buffin, "RCPT TO:<test@inbox.example>"); err == nil {
 					expect := "250 2.1.5 OK"
 					if strings.Index(result, expect) != 0 {
 						t.Error("Expected:", expect, "but got:", result)
@@ -1038,7 +993,7 @@ func TestAllowedHostsEvent(t *testing.T) {
 
 func TestTLSConfigEvent(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -1111,15 +1066,15 @@ func TestTLSConfigEvent(t *testing.T) {
 	}
 
 	// now delete old certs, configure new certs, and send a sighup to load them in
-	if err := deleteIfExists("../../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail2.guerrillamail.com.cert.pem", err)
+	if err := deleteIfExists("../../tests/mail2.example.com.cert.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail2.example.com.cert.pem", err)
 	}
-	if err := deleteIfExists("../../tests/mail2.guerrillamail.com.key.pem"); err != nil {
-		t.Error("could not delete ../../tests/mail2.guerrillamail.com.key.pem", err)
+	if err := deleteIfExists("../../tests/mail2.example.com.key.pem"); err != nil {
+		t.Error("could not delete ../../tests/mail2.example.com.key.pem", err)
 	}
 	time.Sleep(testPauseDuration) // need to pause so that the new certs have different timestamps!
 	// generate a new cert
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -1127,7 +1082,7 @@ func TestTLSConfigEvent(t *testing.T) {
 	// pause for generated cert to output (don't need, since we've fsynced)
 	// time.Sleep(testPauseDuration) // (don't need, since we've fsynced)
 	// did cert output?
-	if _, err := os.Stat("../../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
+	if _, err := os.Stat("../../tests/mail2.example.com.cert.pem"); err != nil {
 		t.Error("Did not create cert ", err)
 	}
 
@@ -1175,11 +1130,11 @@ func TestBadTLSStart(t *testing.T) {
 	if os.Getenv("BE_CRASHER") == "1" {
 		// do the test
 		// first, remove the good certs, if any
-		if err := deleteIfExists("../../tests/mail2.guerrillamail.com.cert.pem"); err != nil {
-			t.Error("could not delete ../../tests/mail2.guerrillamail.com.cert.pem", err)
+		if err := deleteIfExists("../../tests/mail2.example.com.cert.pem"); err != nil {
+			t.Error("could not delete ../../tests/mail2.example.com.cert.pem", err)
 		}
-		if err := deleteIfExists("../../tests/mail2.guerrillamail.com.key.pem"); err != nil {
-			t.Error("could not delete ../../tests/mail2.guerrillamail.com.key.pem", err)
+		if err := deleteIfExists("../../tests/mail2.example.com.key.pem"); err != nil {
+			t.Error("could not delete ../../tests/mail2.example.com.key.pem", err)
 		}
 		// next run the server
 		if err = ioutil.WriteFile("configJsonD.json", []byte(configJsonD), 0644); err != nil {
@@ -1232,7 +1187,7 @@ func TestBadTLSReload(t *testing.T) {
 	}
 	defer cleanTestArtifacts(t)
 	// start with a good cert
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -1269,12 +1224,12 @@ func TestBadTLSReload(t *testing.T) {
 		}
 	}
 	// write some trash data
-	if err = ioutil.WriteFile("./../../tests/mail2.guerrillamail.com.cert.pem",
+	if err = ioutil.WriteFile("./../../tests/mail2.example.com.cert.pem",
 		[]byte("trash data"),
 		0664); err != nil {
 		t.Error(err)
 	}
-	if err = ioutil.WriteFile("./../../tests/mail2.guerrillamail.com.key.pem",
+	if err = ioutil.WriteFile("./../../tests/mail2.example.com.key.pem",
 		[]byte("trash data"),
 		0664); err != nil {
 		t.Error(err)
@@ -1330,7 +1285,7 @@ func TestSetTimeoutEvent(t *testing.T) {
 		t.FailNow()
 	}
 	defer cleanTestArtifacts(t)
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -1423,7 +1378,7 @@ func TestDebugLevelChange(t *testing.T) {
 		t.FailNow()
 	}
 	defer cleanTestArtifacts(t)
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()
@@ -1502,7 +1457,7 @@ func TestDebugLevelChange(t *testing.T) {
 // When reloading with a bad backend config, it should revert to old backend config
 func TestBadBackendReload(t *testing.T) {
 	var err error
-	err = testcert.GenerateCert("mail2.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
+	err = testcert.GenerateCert("mail2.example.com", "", 365*24*time.Hour, false, 2048, "P256", "../../tests/")
 	if err != nil {
 		t.Error("failed to generate a test certificate", err)
 		t.FailNow()

@@ -65,13 +65,17 @@ func Header() Decorator {
 				if e.TLS {
 					protocol = protocol + "S"
 				}
-				var addHead string
-				addHead += "Delivered-To: " + to + "\n"
-				addHead += "Received: from " + e.RemoteIP + " ([" + e.RemoteIP + "])\n"
-				if len(e.RcptTo) > 0 {
-					addHead += "	by " + e.RcptTo[0].Host + " with " + protocol + " id " + hash + "@" + e.RcptTo[0].Host + ";\n"
+				eol := "\n"
+				if e.BinaryMIME {
+					eol = "\r\n"
 				}
-				addHead += "	" + time.Now().Format(time.RFC1123Z) + "\n"
+				var addHead string
+				addHead += "Delivered-To: " + to + eol
+				addHead += "Received: from " + e.RemoteIP + " ([" + e.RemoteIP + "])" + eol
+				if len(e.RcptTo) > 0 {
+					addHead += "	by " + e.RcptTo[0].Host + " with " + protocol + " id " + hash + "@" + e.RcptTo[0].Host + ";" + eol
+				}
+				addHead += "	" + time.Now().Format(time.RFC1123Z) + eol
 				// save the result
 				e.DeliveryHeader = addHead
 			}

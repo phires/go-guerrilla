@@ -73,6 +73,7 @@ type client struct {
 	// replyClass is the first digit of the reply that sendResponse buffered last
 	replyClass   byte
 	state        ClientState
+	bdat         bdatState
 	messagesSent int
 	// xclientReceived is set once the session has seen an XCLIENT command; only one is honoured
 	xclientReceived bool
@@ -151,6 +152,11 @@ func (c *client) sendResponse(r ...interface{}) {
 	}
 }
 
+func (c *client) sendSizeExceeded(maxSize int64) {
+	c.sendResponse(response.Canned.FailMessageSizeExceeded, " ", ErrMessageSizeExceeded.Error(),
+		fmt.Sprintf(" (%d)", maxSize))
+}
+
 // appendResponse adds another reply behind the one that sendResponse has
 // buffered, to be written with it
 func (c *client) appendResponse(r fmt.Stringer) {
@@ -183,23 +189,22 @@ func (c *client) countReply() (tooMany bool) {
 }
 
 // resetTransaction resets the SMTP transaction, ready for the next email (doesn't disconnect)
-// Transaction ends on:
-// -HELO/EHLO/REST command
-// -End of DATA command
-// TLS handshake
+// A greeting, RSET, a TLS handshake or a completed message ends the transaction.
 func (c *client) resetTransaction() {
+	c.bdat = bdatIdle
 	c.Envelope.ResetTransaction()
 }
 
 // sessionState is what a session keeps of its envelope when it has to leave the
 // envelope behind, see detachEnvelope
 type sessionState struct {
-	remoteIP string
-	helo     string
-	tls      bool
-	esmtp    bool
-	mailFrom mail.Address
-	rcptTo   []mail.Address
+	remoteIP   string
+	helo       string
+	tls        bool
+	esmtp      bool
+	binaryMIME bool
+	mailFrom   mail.Address
+	rcptTo     []mail.Address
 }
 
 // sessionState takes a snapshot of what the session keeps in its envelope. It
@@ -208,12 +213,13 @@ type sessionState struct {
 // the session must not touch it again.
 func (c *client) sessionState() sessionState {
 	return sessionState{
-		remoteIP: c.RemoteIP,
-		helo:     c.Helo,
-		tls:      c.TLS,
-		esmtp:    c.ESMTP,
-		mailFrom: c.MailFrom,
-		rcptTo:   c.RcptTo,
+		remoteIP:   c.RemoteIP,
+		helo:       c.Helo,
+		tls:        c.TLS,
+		esmtp:      c.ESMTP,
+		binaryMIME: c.BinaryMIME,
+		mailFrom:   c.MailFrom,
+		rcptTo:     c.RcptTo,
 	}
 }
 
@@ -245,6 +251,7 @@ func (c *client) detachEnvelope(state sessionState) {
 	e.Helo = state.helo
 	e.TLS = state.tls
 	e.ESMTP = state.esmtp
+	e.BinaryMIME = state.binaryMIME
 	e.MailFrom = state.mailFrom
 	// a copy: the backing array of the old slice still belongs to the old envelope
 	e.RcptTo = append([]mail.Address{}, state.rcptTo...)
@@ -305,6 +312,7 @@ func (c *client) init(conn net.Conn, clientID uint64, ep *mail.Pool) {
 	c.bufin.Reset(conn)
 	// reset session data
 	c.state = 0
+	c.bdat = bdatIdle
 	c.killedAt.Store(0)
 	c.killedGuard.Lock()
 	c.KilledAt = time.Time{} // deprecated, kept in sync for API compatibility
@@ -367,10 +375,9 @@ type pathParser func([]byte) error
 func (c *client) parsePath(in []byte, p pathParser) (mail.Address, error) {
 	address := mail.Address{}
 	var err error
-	if len(in) > rfc5321.LimitPath {
+	if err = p(in); err == rfc5321.ErrPathTooLong {
 		return address, errors.New(response.Canned.FailPathTooLong.String())
-	}
-	if err = p(in); err != nil {
+	} else if err != nil {
 		return address, errors.New(response.Canned.FailInvalidAddress.String())
 	} else if c.parser.NullPath {
 		// A bounce has an empty from address. It still is a sender: NullPath is what

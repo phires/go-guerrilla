@@ -30,8 +30,8 @@ func getMockServerConfig() *ServerConfig {
 		Hostname:  "saggydimes.test.com",
 		MaxSize:   1024, // smtp message max size
 		TLS: ServerTLSConfig{
-			PrivateKeyFile: "./tests/mail.guerrillamail.com.key.pem",
-			PublicKeyFile:  "./tests/mail.guerrillamail.com.cert.pem",
+			PrivateKeyFile: "./tests/mail.example.com.key.pem",
+			PublicKeyFile:  "./tests/mail.example.com.cert.pem",
 			StartTLSOn:     true,
 			AlwaysOn:       false,
 		},
@@ -166,10 +166,10 @@ func cleanTestArtifacts(t *testing.T) {
 	if err := deleteIfExists("client.test.pem"); err != nil {
 		t.Error(err)
 	}
-	if err := deleteIfExists("./tests/mail.guerrillamail.com.key.pem"); err != nil {
+	if err := deleteIfExists("./tests/mail.example.com.key.pem"); err != nil {
 		t.Error(err)
 	}
-	if err := deleteIfExists("./tests/mail.guerrillamail.com.cert.pem"); err != nil {
+	if err := deleteIfExists("./tests/mail.example.com.cert.pem"); err != nil {
 		t.Error(err)
 	}
 	if err := deleteIfExists("./tests/different-go-guerrilla.pid"); err != nil {
@@ -557,7 +557,7 @@ func TestGithubIssue199(t *testing.T) {
 	conn, server := getMockServerConn(sc, t)
 	server.backend().Start()
 
-	server.setAllowedHosts([]string{"grr.la", "fake.com", "[1.1.1.1]", "[2001:db8::8a2e:370:7334]", "saggydimes.test.com"})
+	server.setAllowedHosts([]string{"inbox.example", "fake.com", "[1.1.1.1]", "[2001:db8::8a2e:370:7334]", "saggydimes.test.com"})
 
 	client := NewClient(conn.Server, 1, mainlog, mail.NewPool(5))
 	var wg sync.WaitGroup
@@ -662,9 +662,9 @@ func TestGithubIssue199(t *testing.T) {
 
 	/*
 		user part:
-		" al\ph\a "@grr.la should be " alpha "@grr.la.
-		"alpha"@grr.la should be alpha@grr.la.
-		"alp\h\a"@grr.la should be alpha@grr.la.
+		" al\ph\a "@inbox.example should be " alpha "@inbox.example.
+		"alpha"@inbox.example should be alpha@inbox.example.
+		"alp\h\a"@inbox.example should be alpha@inbox.example.
 	*/
 
 	if err := w.PrintfLine("RSET"); err != nil {
@@ -677,7 +677,7 @@ func TestGithubIssue199(t *testing.T) {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
-	if err := w.PrintfLine("RCPT TO: <\" al\\ph\\a \"@grr.la>"); err != nil {
+	if err := w.PrintfLine("RCPT TO: <\" al\\ph\\a \"@inbox.example>"); err != nil {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
@@ -686,7 +686,7 @@ func TestGithubIssue199(t *testing.T) {
 	}
 
 	// the unnecessary \\ should be removed
-	if rcpt := client.RcptTo[0].String(); rcpt != "\" alpha \"@grr.la" {
+	if rcpt := client.RcptTo[0].String(); rcpt != "\" alpha \"@inbox.example" {
 		t.Error(rcpt)
 	}
 
@@ -700,13 +700,13 @@ func TestGithubIssue199(t *testing.T) {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
-	if err := w.PrintfLine("RCPT TO: <\"alpha\"@grr.la>"); err != nil {
+	if err := w.PrintfLine("RCPT TO: <\"alpha\"@inbox.example>"); err != nil {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
 
 	// we don't need to quote, so stringer should return without the quotes
-	if rcpt := client.RcptTo[0].String(); rcpt != "alpha@grr.la" {
+	if rcpt := client.RcptTo[0].String(); rcpt != "alpha@inbox.example" {
 		t.Error(rcpt)
 	}
 
@@ -720,14 +720,14 @@ func TestGithubIssue199(t *testing.T) {
 		t.Error(err)
 	}
 	line, _ = r.ReadLine()
-	if err := w.PrintfLine("RCPT TO: <\"a\\l\\pha\"@grr.la>"); err != nil {
+	if err := w.PrintfLine("RCPT TO: <\"a\\l\\pha\"@inbox.example>"); err != nil {
 		t.Error(err)
 	}
 
 	line, _ = r.ReadLine()
 
 	// we don't need to quote, so stringer should return without the quotes
-	if rcpt := client.RcptTo[0].String(); rcpt != "alpha@grr.la" {
+	if rcpt := client.RcptTo[0].String(); rcpt != "alpha@inbox.example" {
 		t.Error(rcpt)
 	}
 
@@ -1526,7 +1526,7 @@ func TestGatewayTimeout(t *testing.T) {
 
 	cfg := &AppConfig{
 		LogFile:      log.OutputOff.String(),
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 	}
 	cfg.BackendConfig = bcfg
 
@@ -1554,13 +1554,13 @@ func TestGatewayTimeout(t *testing.T) {
 		// perform 2 transactions
 		// both should panic.
 		for i := 0; i < 2; i++ {
-			if _, err := fmt.Fprint(conn, "MAIL FROM:<test@example.com>r\r\n"); err != nil {
+			if _, err := fmt.Fprint(conn, "MAIL FROM:<test@example.com>\r\n"); err != nil {
 				t.Error(err)
 			}
 			if str, err = in.ReadString('\n'); err != nil {
 				t.Error(err)
 			}
-			if _, err := fmt.Fprint(conn, "RCPT TO:<test@grr.la>\r\n"); err != nil {
+			if _, err := fmt.Fprint(conn, "RCPT TO:<test@inbox.example>\r\n"); err != nil {
 				t.Error(err)
 			}
 			if str, err = in.ReadString('\n'); err != nil {
@@ -1613,7 +1613,7 @@ func TestGatewayPanic(t *testing.T) {
 
 	cfg := &AppConfig{
 		LogFile:      log.OutputOff.String(),
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 	}
 	cfg.BackendConfig = bcfg
 
@@ -1644,13 +1644,13 @@ func TestGatewayPanic(t *testing.T) {
 		// sure that the client waits until processing finishes, and the
 		// timeout event is captured.
 		for i := 0; i < 2; i++ {
-			if _, err := fmt.Fprint(conn, "MAIL FROM:<test@example.com>r\r\n"); err != nil {
+			if _, err := fmt.Fprint(conn, "MAIL FROM:<test@example.com>\r\n"); err != nil {
 				t.Error(err)
 			}
 			if _, err = in.ReadString('\n'); err != nil {
 				t.Error(err)
 			}
-			if _, err := fmt.Fprint(conn, "RCPT TO:<test@grr.la>\r\n"); err != nil {
+			if _, err := fmt.Fprint(conn, "RCPT TO:<test@inbox.example>\r\n"); err != nil {
 				t.Error(err)
 			}
 			if _, err = in.ReadString('\n'); err != nil {
@@ -1692,8 +1692,8 @@ func TestAllowsHosts(t *testing.T) {
 	defer cleanTestArtifacts(t)
 	s := server{}
 	allowedHosts := []string{
-		"spam4.me",
-		"grr.la",
+		"alias.example",
+		"inbox.example",
 		"newhost.com",
 		"example.*",
 		"*.test",
@@ -1706,7 +1706,7 @@ func TestAllowsHosts(t *testing.T) {
 	s.setAllowedHosts(allowedHosts)
 
 	testTable := map[string]bool{
-		"spam4.me":                true,
+		"alias.example":           true,
 		"dont.match":              false,
 		"example.com":             true,
 		"another.example.com":     false,
@@ -1748,7 +1748,7 @@ func TestAllowsHosts(t *testing.T) {
 	}
 
 	// no wilcards
-	s.setAllowedHosts([]string{"grr.la", "example.com"})
+	s.setAllowedHosts([]string{"inbox.example", "example.com"})
 
 }
 
@@ -1916,14 +1916,14 @@ func TestProxyReadHasDeadline(t *testing.T) {
 // goroutine and a pool slot forever.
 func TestAlwaysOnTLSHandshakeHasDeadline(t *testing.T) {
 	defer cleanTestArtifacts(t)
-	if err := testcert.GenerateCert("mail.guerrillamail.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
+	if err := testcert.GenerateCert("mail.example.com", "", 365*24*time.Hour, false, 2048, "P256", "./tests/"); err != nil {
 		t.Fatal("could not generate a test certificate:", err)
 	}
 	s, backend := newTestServer(t, "127.0.0.1:2542", 10, 1)
 	sc := s.configStore.Load().(ServerConfig)
 	sc.TLS.AlwaysOn = true
-	sc.TLS.PrivateKeyFile = "./tests/mail.guerrillamail.com.key.pem"
-	sc.TLS.PublicKeyFile = "./tests/mail.guerrillamail.com.cert.pem"
+	sc.TLS.PrivateKeyFile = "./tests/mail.example.com.key.pem"
+	sc.TLS.PublicKeyFile = "./tests/mail.example.com.cert.pem"
 	s.setConfig(&sc)
 	if err := s.configureTLS(); err != nil {
 		t.Fatal("could not configure TLS:", err)
@@ -2080,7 +2080,7 @@ func TestRemoveServerAfterShutdown(t *testing.T) {
 	defer cleanTestArtifacts(t)
 	cfg := &AppConfig{
 		LogFile:      log.OutputOff.String(),
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		Servers: []ServerConfig{
 			{
 				IsEnabled:       true,
@@ -2193,7 +2193,7 @@ func TestMakeServersMapRace(t *testing.T) {
 	ifaces := []string{
 		"127.0.0.1:2534", "127.0.0.1:2535", "127.0.0.1:2536", "127.0.0.1:2537",
 	}
-	ac := &AppConfig{LogFile: log.OutputOff.String(), AllowedHosts: []string{"grr.la"}}
+	ac := &AppConfig{LogFile: log.OutputOff.String(), AllowedHosts: []string{"inbox.example"}}
 	for _, iface := range ifaces {
 		ac.Servers = append(ac.Servers, ServerConfig{
 			IsEnabled:       true,
@@ -2364,7 +2364,7 @@ func TestDaemonStartReportsListenError(t *testing.T) {
 
 	cfg := &AppConfig{
 		LogFile:      log.OutputOff.String(),
-		AllowedHosts: []string{"grr.la"},
+		AllowedHosts: []string{"inbox.example"},
 		Servers: []ServerConfig{
 			{
 				IsEnabled:       true,
@@ -2438,9 +2438,11 @@ func TestClientKillRace(t *testing.T) {
 
 // capturedMail is what the backend was asked to save
 type capturedMail struct {
-	from string
-	rcpt []string
-	data string
+	from       string
+	rcpt       []string
+	data       string
+	binaryMIME bool
+	subject    string
 }
 
 // captureSession starts a session on a server whose backend keeps a copy of
@@ -2462,7 +2464,7 @@ func captureSessionWith(t *testing.T, sc *ServerConfig, backendConfig backends.B
 		return func(p backends.Processor) backends.Processor {
 			return backends.ProcessWith(func(e *mail.Envelope, task backends.SelectTask) (backends.Result, error) {
 				if task == backends.TaskSaveMail {
-					m := capturedMail{from: e.MailFrom.String(), data: e.Data.String()}
+					m := capturedMail{from: e.MailFrom.String(), data: e.Data.String(), binaryMIME: e.BinaryMIME, subject: e.Subject}
 					for i := range e.RcptTo {
 						m.rcpt = append(m.rcpt, e.RcptTo[i].String())
 					}
@@ -2799,12 +2801,7 @@ func TestTransactionDoesNotLeakIntoNextSession(t *testing.T) {
 	// session A opens a transaction and leaves, the way a recipient verification
 	// callout from another mail server does
 	a, w, r, wg := session(connA, 1)
-	expectReply(t, w, r, "EHLO a.example.net", "250")
-	for i := 0; i < 5; i++ { // the rest of the EHLO reply
-		if line, _ := r.ReadLine(); strings.HasPrefix(line, "250 ") {
-			break
-		}
-	}
+	expectChunking(t, w, r)
 	expectReply(t, w, r, "MAIL FROM:<alice@a.example.net>", "250")
 	expectReply(t, w, r, "RCPT TO:<bob@test.com>", "250")
 	expectReply(t, w, r, "RCPT TO:<carol@test.com>", "250")
