@@ -255,6 +255,27 @@ func TestConfigLoad(t *testing.T) {
 	}
 }
 
+func TestSMTPBannerValidation(t *testing.T) {
+	const host = "mail.example.org"
+	sc := ServerConfig{Hostname: host}
+	sc.SMTPBanner = strings.Repeat("x", 512-len("220 "+host+" \r\n"))
+	if err := sc.Validate(); err != nil {
+		t.Fatal("512-byte greeting rejected:", err)
+	}
+	for _, banner := range []string{
+		sc.SMTPBanner + "x", "ready\r\n250 OK", "ready\r", "ready\n", "a\x00b", "a\x7fb", "Grüße",
+	} {
+		sc.SMTPBanner = banner
+		if err := sc.Validate(); err == nil || !strings.Contains(err.Error(), "smtp_banner") {
+			t.Errorf("expected smtp_banner error for %q, got %v", banner, err)
+		}
+	}
+	sc = ServerConfig{Hostname: host + "\r\n250 OK"}
+	if err := sc.Validate(); err == nil || !strings.Contains(err.Error(), "host_name") {
+		t.Errorf("expected host_name error for a multiline greeting, got %v", err)
+	}
+}
+
 // Test the sample config to make sure a valid one is given!
 func TestSampleConfig(t *testing.T) {
 	fileName := "goguerrilla.conf.sample"

@@ -199,6 +199,19 @@ Use as a Daemon
     - [Re-open logs](https://github.com/phires/go-guerrilla/wiki/Running-from-command-line#re-open-log-file)
     - [Examples](https://github.com/phires/go-guerrilla/wiki/Running-from-command-line#examples)
 
+### SMTP greeting
+
+By default, each listener greets clients with `220 <host_name>`. To append
+text, set `smtp_banner` in that listener's entry in `servers` (Go field
+`ServerConfig.SMTPBanner`). For example, `"host_name": "mail.example.org"` and
+`"smtp_banner": "ESMTP ready"` produce `220 mail.example.org ESMTP ready`.
+Omit `smtp_banner` or set it to `""` to send just the code and hostname.
+
+Use one line of printable ASCII or tabs. The full greeting, including the code,
+hostname and CRLF, must fit in 512 bytes. Changes apply to new connections
+after a configuration reload. HELO, EHLO and STARTTLS replies are independent
+of this setting.
+
 ### Other topics
 
 - [Using Nginx as a proxy](https://github.com/phires/go-guerrilla/wiki/Using-Nginx-as-a-proxy)
