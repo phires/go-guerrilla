@@ -7,8 +7,9 @@ To be used as a package in your Go project, or as a stand-alone daemon by runnin
 
 Original author of this projekt is https://github.com/flashmob.
 
-Supports MySQL and Redis out-of-the-box, with many other vendor provided _processors_,
-such as [MailDir](https://github.com/flashmob/maildir-processor) and even [FastCGI](https://github.com/flashmob/fastcgi-processor)! 
+Supports MySQL, Redis, [S3](#saving-email-to-s3) and [Azure Blob Storage](#saving-email-to-azure-blob-storage)
+out of the box. Third-party _processors_ include
+[MailDir](https://github.com/flashmob/maildir-processor) and [FastCGI](https://github.com/flashmob/fastcgi-processor).
 See below for a list of available processors.
 
 ![Go Guerrilla](/GoGuerrilla.png)
@@ -37,6 +38,9 @@ For more details about the backend system, see the:
 ### License
 
 The software is using MIT License (MIT) - contributors welcome.
+The S3 processor uses the MinIO Go client under the [Apache License 2.0](third_party/minio-go/LICENSE).
+See the [MinIO notice](third_party/minio-go/NOTICE).
+The AzureBlob processor uses the [MIT-licensed Azure SDK for Go](third_party/azure-sdk-for-go/LICENSE.txt).
 
 ### Features
 
@@ -61,8 +65,7 @@ Get started in just a few lines of code!
  taking advantage of Go's channels and go-routines. 
 - Modular [backend system](https://github.com/phires/go-guerrilla/wiki/Backends,-configuring-and-extending)
  structured using a [decorator-like pattern](https://en.wikipedia.org/wiki/Decorator_pattern) which allows the chaining of components (a.k.a. _Processors_) via the config.  
-- Different ways for processing / delivering email: Supports MySQL and Redis out-of-the box, many other 
-vendor provided processors available.
+- Built-in storage for MySQL, Redis, S3 and Azure Blob Storage, plus third-party processors.
 
 ### Roadmap / Contributing 
 
@@ -232,7 +235,91 @@ There are a few default _processors_ to get you started.
 |HeadersParser|Parses MIME headers and also populates the Subject field of the envelope|
 |MySQL|Saves the emails to MySQL.|
 |Redis|Saves the email data to Redis.|
+|[S3](#saving-email-to-s3)|Saves each message to Amazon S3 or an S3-compatible service.|
+|[AzureBlob](#saving-email-to-azure-blob-storage)|Saves each message as an Azure block blob.|
 |GuerrillaDbRedis|A 'monolithic' processor used at Guerrilla Mail; included for example
+
+### Object storage
+
+Put `S3` or `AzureBlob` last in the save chain. Each SMTP transaction writes one
+`message/rfc822` object, even with multiple recipients. The object contains
+the headers and body as received by the backend, including MIME attachments.
+The SMTP reader removes dot-stuffing and normalizes line endings to LF.
+Add `Header` after `Hasher` to include Go-Guerrilla's delivery headers.
+
+Both examples store mail under `inbox/<queue-id>`. The prefix is optional and used
+verbatim. The ID in the SMTP reply is the first hash from `Hasher`. If you omit
+`Hasher`, the storage processor generates a fresh ID for each message.
+
+The processor uses the time remaining in `gw_save_timeout` and only reports
+success after storage confirms the write. Upload errors, name conflicts and
+timeouts return SMTP `451` so the sender can retry. If the object was written
+but its acknowledgement was lost, a retry may store another copy.
+
+### Saving email to S3
+
+Create a private bucket and set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+in the daemon's environment. For temporary credentials, also set `AWS_SESSION_TOKEN`.
+Replace the `backend_config` section in your configuration with the example below,
+using your own bucket and region.
+
+```json
+{
+    "backend_config": {
+        "save_process": "Hasher|S3",
+        "s3_endpoint": "s3.amazonaws.com",
+        "s3_bucket_name": "example-incoming-mail",
+        "s3_region": "eu-central-1",
+        "s3_prefix": "inbox/",
+        "gw_save_timeout": "30s"
+    }
+}
+```
+
+- Set `s3_endpoint` to a host with an optional port, such as `minio.example.org:9000`.
+  TLS is on by default. Use `"s3_use_tls": false` only for a trusted HTTP endpoint.
+- With a region set, the processor writes directly to the existing bucket using
+  [`s3:PutObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html).
+  Without a region, the client may need to look up the bucket location.
+  Set `"s3_create_bucket": true` to check for the bucket at startup and create it
+  if missing. This requires additional permissions.
+- To supply credentials in the config, set both `s3_access_key_id` and
+  `s3_secret_access_key`, plus `s3_session_token` if needed. These take precedence
+  over the environment. Credentials are read when the backend starts.
+  Restart the daemon after changing its environment.
+
+### Saving email to Azure Blob Storage
+
+Create a private container and grant the daemon's identity write access to it.
+For example, assign [Storage Blob Data Contributor](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-quickstart-blobs-go)
+at container scope. Set the storage account name and container in `backend_config`.
+
+```json
+{
+    "backend_config": {
+        "save_process": "Hasher|AzureBlob",
+        "azure_storage_account": "mymailstorage",
+        "azure_container": "incoming-mails",
+        "azure_prefix": "inbox/",
+        "gw_save_timeout": "30s"
+    }
+}
+```
+
+With `azure_storage_account` set, the processor uses the public Azure endpoint
+`https://<account>.blob.core.windows.net` and the SDK's
+[`DefaultAzureCredential`](https://learn.microsoft.com/en-us/azure/developer/go/sdk/authentication/credential-chains).
+For a managed identity, set `AZURE_TOKEN_CREDENTIALS=ManagedIdentityCredential`
+to select it explicitly.
+
+Alternatively, omit `azure_storage_account` and set `AZURE_STORAGE_CONNECTION_STRING`
+in the daemon's environment. Supply a full connection string with an account key
+or a shared access signature (SAS). Restart the daemon after changing its environment.
+HTTPS is required except for loopback IP addresses used by local emulators such
+as [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite).
+
+The processor does not create or list containers. It checks access when writing
+the message. For large messages, all blocks must be committed before acceptance.
 
 ### Available Processors
 

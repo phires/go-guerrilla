@@ -239,7 +239,11 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 	workerMsg.reset(e, task)
 	// One timer for the whole operation, so that a slow enqueue plus a slow save
 	// cannot add up to twice the configured timeout.
-	timer := time.NewTimer(gw.saveTimeout())
+	timeout := gw.saveTimeout()
+	if task == TaskSaveMail && e != nil {
+		e.DeliveryDeadline = time.Now().Add(timeout)
+	}
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	// place on the channel so that one of the save mail workers can pick it up.
 	// The conveyor only buffers workersSize messages, so this send blocks as soon
@@ -413,7 +417,6 @@ func (gw *BackendGateway) Reinitialize() error {
 
 	err := gw.Initialize(gw.config)
 	if err != nil {
-		fmt.Println("reinitialize to ", gw.config, err)
 		return fmt.Errorf("error while initializing the backend: %s", err)
 	}
 

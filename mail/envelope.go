@@ -161,6 +161,9 @@ type Envelope struct {
 	Hashes []string
 	// additional delivery header that may be added
 	DeliveryHeader string
+	// DeliveryDeadline is when the gateway stops waiting for this save.
+	// A zero value means no deadline was supplied.
+	DeliveryDeadline time.Time
 	// Email(s) will be queued with this id
 	QueuedId string
 	// ESMTP: true if EHLO was used
@@ -282,6 +285,7 @@ func (e *Envelope) ResetTransaction() {
 	e.Header = nil
 	e.Hashes = make([]string, 0)
 	e.DeliveryHeader = ""
+	e.DeliveryDeadline = time.Time{}
 	e.Values = make(map[string]interface{})
 }
 

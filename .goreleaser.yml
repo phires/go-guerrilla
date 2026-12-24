@@ -39,7 +39,10 @@ archives:
   - name_template: "guerrillad_{{ .Os }}_{{ .Arch }}"
     format: zip
     files:
-      - none*
+      - LICENSE
+      - third_party/azure-sdk-for-go/LICENSE.txt
+      - third_party/minio-go/LICENSE
+      - third_party/minio-go/NOTICE
 changelog:
   sort: asc
   filters:
