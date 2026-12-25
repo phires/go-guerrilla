@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/phires/go-guerrilla/backends"
 	"github.com/phires/go-guerrilla/log"
 	"github.com/phires/go-guerrilla/mail"
 	"github.com/phires/go-guerrilla/mail/rfc5321"
@@ -74,6 +76,7 @@ type client struct {
 	replyClass   byte
 	state        ClientState
 	bdat         bdatState
+	stream       *backends.Observation
 	messagesSent int
 	// xclientReceived is set once the session has seen an XCLIENT command; only one is honoured
 	xclientReceived bool
@@ -188,9 +191,31 @@ func (c *client) countReply() (tooMany bool) {
 	return c.failures >= MaxErrors
 }
 
+// messageWriter runs after SMTP framing. Only the first accepted chunk can
+// open an observation, even if a backend reload occurs between BDAT commands.
+func (c *client) messageWriter(b backends.Backend) io.Writer {
+	if c.bdat == bdatIdle {
+		if sb, ok := b.(backends.StreamingBackend); ok {
+			c.stream = sb.OpenStream(c.Envelope)
+		}
+	}
+	if c.stream != nil {
+		return io.MultiWriter(&c.Data, c.stream)
+	}
+	return &c.Data
+}
+
+func (c *client) abortStream() {
+	if c.stream != nil {
+		c.stream.Abort()
+		c.stream = nil
+	}
+}
+
 // resetTransaction resets the SMTP transaction, ready for the next email (doesn't disconnect)
 // A greeting, RSET, a TLS handshake or a completed message ends the transaction.
 func (c *client) resetTransaction() {
+	c.abortStream()
 	c.bdat = bdatIdle
 	c.Envelope.ResetTransaction()
 }

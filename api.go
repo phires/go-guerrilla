@@ -37,6 +37,12 @@ func (d *Daemon) AddProcessor(name string, pc backends.ProcessorConstructor) {
 	backends.Svc.AddProcessor(name, pc)
 }
 
+// AddStreamProcessor registers a constructor for backend_config.stream_process.
+// Register before starting the daemon, just like AddProcessor.
+func (d *Daemon) AddStreamProcessor(name string, pc backends.StreamProcessorConstructor) {
+	backends.Svc.AddStreamProcessor(name, pc)
+}
+
 // Starts the daemon, initializing d.Config, d.Logger and d.Backend with defaults
 // can only be called once through the lifetime of the program
 func (d *Daemon) Start() (err error) {

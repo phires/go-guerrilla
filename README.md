@@ -315,6 +315,53 @@ There are a few default _processors_ to get you started.
 |[AzureBlob](#saving-email-to-azure-blob-storage)|Saves each message as an Azure block blob.|
 |GuerrillaRedisDB|Stores the compressed message in Redis and batches metadata inserts into SQL. If the Redis write fails, SQL also stores the message. Only the first recipient is processed.|
 
+### Observing messages during receipt
+
+The default `processing_mode` is `legacy`. Existing configurations keep their
+current behavior. To observe incoming messages, add these settings to your
+existing `backend_config`. Keep your usual `save_process` and `validate_process`.
+
+```json
+{
+    "processing_mode": "hybrid",
+    "stream_process": "StreamChecksum|StreamMetrics",
+    "stream_error_policy": "observe",
+    "stream_timeout": "3m"
+}
+```
+
+In hybrid mode the server sends copies of incoming bytes to an asynchronous
+processor chain. It still buffers the whole message in `Envelope.Data` and
+calls `save_process` once after receipt. Only the classic backend determines
+the SMTP delivery reply. To switch back, remove the four settings above.
+
+* `StreamChecksum` logs the SHA-256 digest. `StreamMetrics` logs the byte
+  count and elapsed time. Match the info log entries using `stream_id`, which
+  is unique within the running process. The initial `queue_id` can repeat or
+  change during a save.
+* Both processors see the same input as `Envelope.Data`, before any delivery
+  headers are added. DATA removes dot-stuffing and normalizes CRLF to LF.
+  BDAT preserves all payload bytes, including BINARYMIME. A single stream spans
+  all chunks through LAST.
+* Observation is best effort. The gateway allows 64 simultaneous observations,
+  each with eight queued blocks of up to 32 KiB. A full queue has a total wait
+  budget of 10 ms per message. Overload, observer errors and timeouts skip
+  or abort observation and produce a warning or error in the log. The default
+  `stream_timeout` covers three minutes from the start of receipt, independently
+  of `gw_save_timeout`.
+* An observation can finish even if the subsequent save fails. Use this mode
+  for diagnostics. A stream-only mode and mandatory observers are unsupported.
+
+To add a processor, register a [StreamProcessorConstructor](backends/stream.go)
+with `Daemon.AddStreamProcessor` before startup. The gateway creates a new
+chain for each message and passes each constructor a metadata snapshot.
+Forward writes to the supplied `io.Writer` and honor context cancellation.
+On complete input the gateway calls `Commit` from left to right so each
+processor can flush to the next. On reset, disconnect during receipt,
+rejected input, backend shutdown or failure, it calls `Abort` on all opened
+processors that have yet to commit. A processor that ignores cancellation
+can occupy a slot and delay backend shutdown until the shutdown timeout.
+
 ### Object storage
 
 Put `S3` or `AzureBlob` last in the save chain. Each SMTP transaction writes one

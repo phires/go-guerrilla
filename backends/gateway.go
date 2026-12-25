@@ -41,6 +41,8 @@ type BackendGateway struct {
 	workersStopped chan struct{}
 	processors     []Processor
 	validators     []Processor
+	streamConfig   *streamConfig
+	streams        atomic.Pointer[streamPool]
 
 	// controls access to the gateway's configuration and worker set
 	sync.Mutex
@@ -388,6 +390,9 @@ func (gw *BackendGateway) Shutdown() error {
 		// release anything that is waiting to put a message on the conveyor before
 		// the workers go away, otherwise it would wait for a reader that never comes
 		gw.signalShutdown()
+		if streams := gw.streams.Swap(nil); streams != nil {
+			streams.shutdown()
+		}
 		// send a signal to all workers
 		gw.stopWorkers()
 		// wait for workers to stop, but not forever
@@ -475,6 +480,11 @@ func (gw *BackendGateway) Initialize(cfg BackendConfig) error {
 		gw.setState(BackendStateError)
 		return err
 	}
+	gw.streamConfig, err = parseStreamConfig(cfg)
+	if err != nil {
+		gw.setState(BackendStateError)
+		return err
+	}
 	workersSize := gw.workersSize()
 	if workersSize < 1 {
 		gw.setState(BackendStateError)
@@ -526,6 +536,9 @@ func (gw *BackendGateway) Start() error {
 		// channel, so that it can give up after a grace period.
 		var wg sync.WaitGroup
 		wg.Add(workersSize)
+		if gw.streamConfig != nil {
+			gw.streams.Store(gw.streamConfig.start(&wg))
+		}
 		stopped := make(chan struct{})
 		gw.workersStopped = stopped
 		go func() {

@@ -716,6 +716,7 @@ func (s *server) isShuttingDown() bool {
 // Handles an entire client SMTP exchange
 func (s *server) handleClient(client *client) {
 	defer client.closeConn()
+	defer client.abortStream()
 	sc := s.configStore.Load().(ServerConfig)
 	// Nothing below here may touch the network without a deadline. With
 	// tls.always_on the handshake is the very first operation, with proxyon it's
@@ -922,7 +923,7 @@ func (s *server) handleClient(client *client) {
 				client.sendResponse(r.FailBDATSequence)
 
 			case client.bdat == bdatReceiving && (cmdRCPT.match(cmd) || cmdMAIL.match(cmd) || cmdSTARTTLS.match(cmd)):
-				client.bdat = bdatFailed
+				client.failBDAT()
 				client.sendResponse(r.FailBDATSequence)
 
 			case cmdHELO.match(cmd):
@@ -1086,7 +1087,7 @@ func (s *server) handleClient(client *client) {
 				// RFC 3030 sections 2 and 3: either a previous chunk or
 				// BODY=BINARYMIME rules out DATA, even before the first BDAT.
 				if client.bdat == bdatReceiving || client.BinaryMIME {
-					client.bdat = bdatFailed
+					client.failBDAT()
 					client.sendResponse(r.FailBDATSequence)
 					break
 				}
@@ -1134,7 +1135,7 @@ func (s *server) handleClient(client *client) {
 			// if the client goes a little over. Anything above will err
 			client.bufin.setLimit(sc.MaxSize + 1024000) // This a hard limit.
 
-			n, err := client.Data.ReadFrom(newDataReader(client.bufin.Reader))
+			n, err := io.Copy(client.messageWriter(s.backend()), newDataReader(client.bufin.Reader))
 			if n > sc.MaxSize {
 				err = ErrMessageSizeExceeded
 			}
@@ -1211,6 +1212,10 @@ func (s *server) handleClient(client *client) {
 // finishMessage submits a complete DATA or BDAT message once, sends the
 // backend reply and releases the transaction. A failed BDAT also needs RSET.
 func (s *server) finishMessage(client *client) bool {
+	if client.stream != nil {
+		client.stream.Finish()
+		client.stream = nil
+	}
 	// what belongs to the connection, the transaction ends here either way
 	state := client.sessionState()
 	state.mailFrom, state.rcptTo, state.binaryMIME = mail.Address{}, nil, false

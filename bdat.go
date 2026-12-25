@@ -35,6 +35,11 @@ func parseBDAT(args []byte) (size int64, last, valid bool) {
 	return int64(n), last, !found || last
 }
 
+func (c *client) failBDAT() {
+	c.abortStream()
+	c.bdat = bdatFailed
+}
+
 func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 	r := &response.Canned
 	size, last, valid := parseBDAT(args)
@@ -61,9 +66,11 @@ func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 	// The payload follows the command immediately, even when it is refused.
 	// setLimit replaces the command read limit below the buffer. CopyN also
 	// counts bytes already buffered, leaving any pipelined commands intact.
-	var dst io.Writer = &c.Data
+	dst := io.Discard
 	if reject != nil {
-		dst = io.Discard
+		c.failBDAT()
+	} else {
+		dst = c.messageWriter(s.backend())
 	}
 	if size > 0 {
 		c.bufin.setLimit(size)
@@ -75,7 +82,6 @@ func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 	}
 
 	if reject != nil {
-		c.bdat = bdatFailed
 		if reject == r.FailMessageSizeExceeded {
 			c.sendSizeExceeded(maxSize)
 		} else {
@@ -95,7 +101,7 @@ func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 		return
 	}
 	if !s.finishMessage(c) {
-		c.bdat = bdatFailed
+		c.failBDAT()
 	}
 }
 
