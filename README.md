@@ -114,7 +114,7 @@ Getting started
 
 #### Dependencies
 
-Go-Guerrilla requires Go 1.25 or later and uses Go Modules for dependency management.
+Go-Guerrilla requires Go 1.26 or later and uses Go Modules for dependency management.
 Build with a current, patched Go release to pick up TLS updates.
 
 To build the binary run:
@@ -174,10 +174,7 @@ import (
 
 ```
 
-You should use the `dep ensure` command to get all dependencies, as Go-Guerrilla uses 
-[dep](https://golang.github.io/dep/) for dependency management. 
-
-Otherise, ``$ go get ./...`` should work if you're in a hurry.
+After adding the import, run `go mod tidy` in your project to resolve the dependencies.
 
 #### 2. Start a server
 
