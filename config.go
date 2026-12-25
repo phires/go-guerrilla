@@ -106,8 +106,8 @@ type ServerConfig struct {
 }
 
 type ServerTLSConfig struct {
-	// TLS Protocols to use. [0] = min, [1]max
-	// Use Go's default if empty
+	// Protocols sets the minimum and optional maximum TLS version.
+	// Defaults to TLS 1.2 through the highest version supported by Go.
 	//
 	// DEPRECATION NOTICE for Protocols, Ciphers and Curves: a name that is not
 	// known (see TLSProtocols, TLSCiphers, TLSCurves) is ignored, and the server
@@ -115,11 +115,11 @@ type ServerTLSConfig struct {
 	// misspelled name silently leaves the server with weaker settings than the
 	// config asks for.
 	Protocols []string `json:"protocols,omitempty"`
-	// TLS Ciphers to use.
-	// Use Go's default if empty
+	// Ciphers selects cipher suites for TLS 1.2 and earlier. If empty, Go
+	// selects its defaults. Go always selects the TLS 1.3 cipher suites.
 	Ciphers []string `json:"ciphers,omitempty"`
-	// TLS Curves to use.
-	// Use Go's default if empty
+	// Curves limits the allowed key exchange groups. Leave empty to use Go's
+	// defaults, including hybrid post-quantum key exchange for TLS 1.3.
 	Curves []string `json:"curves,omitempty"`
 	// PrivateKeyFile path to cert private key in PEM format.
 	PrivateKeyFile string `json:"private_key_file"`
@@ -143,8 +143,7 @@ type ServerTLSConfig struct {
 	// The following used to watch certificate changes so that the TLS can be reloaded
 	_privateKeyFileMtime int64
 	_publicKeyFileMtime  int64
-	// controls whether the server selects the
-	// client's most preferred cipher suite
+	// Deprecated: Go selects cipher suites automatically and ignores this setting.
 	PreferServerCipherSuites bool `json:"prefer_server_cipher_suites,omitempty"`
 	// StartTLSOn should we offer STARTTLS command. Cert must be valid.
 	// False by default
@@ -153,66 +152,38 @@ type ServerTLSConfig struct {
 	AlwaysOn bool `json:"tls_always_on,omitempty"`
 }
 
-// https://golang.org/pkg/crypto/tls/#pkg-constants
-// Ciphers introduced before Go 1.7 are listed here,
-// ciphers since Go 1.8, see tls_go1.8.go
-// ....... since Go 1.13, see tls_go1.13.go
-var TLSCiphers = map[string]uint16{
+// TLSCiphers maps configuration names to IDs. Recognize legacy suites for
+// explicit configurations without adding them to Go's defaults.
+var TLSCiphers = func() map[string]uint16 {
+	names := map[string]uint16{
+		// Older configurations used these names without the SHA256 suffix.
+		"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305":   tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305": tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+	}
+	for _, suite := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+		names[suite.Name] = suite.ID
+	}
+	return names
+}()
 
-	// Note: Generally avoid using CBC unless for compatibility
-	// The following ciphersuites are not configurable for TLS 1.3
-	// see tls_go1.13.go for a list of ciphersuites always used in TLS 1.3
-
-	"TLS_RSA_WITH_3DES_EDE_CBC_SHA":        tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
-	"TLS_RSA_WITH_AES_128_CBC_SHA":         tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-	"TLS_RSA_WITH_AES_256_CBC_SHA":         tls.TLS_RSA_WITH_AES_256_CBC_SHA,
-	"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA": tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-	"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA": tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-	"TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA":  tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
-	"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA":   tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-	"TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA":   tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-
-	"TLS_RSA_WITH_RC4_128_SHA":        tls.TLS_RSA_WITH_RC4_128_SHA,
-	"TLS_RSA_WITH_AES_128_GCM_SHA256": tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-	"TLS_RSA_WITH_AES_256_GCM_SHA384": tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-
-	"TLS_ECDHE_ECDSA_WITH_RC4_128_SHA":        tls.TLS_ECDHE_ECDSA_WITH_RC4_128_SHA,
-	"TLS_ECDHE_RSA_WITH_RC4_128_SHA":          tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA,
-	"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256": tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-	"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384":   tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-	"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384": tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-
-	// Ciphersuites added since Go 1.8
-	"TLS_RSA_WITH_AES_128_CBC_SHA256":         tls.TLS_RSA_WITH_AES_128_CBC_SHA256,
-	"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256": tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
-	"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256":   tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
-	"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256":   tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-	"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305":    tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-	"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305":  tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-
-	// see tls_go1.13 for new TLS 1.3 ciphersuites
-	// Note that TLS 1.3 ciphersuites are not configurable
-}
-
-// https://golang.org/pkg/crypto/tls/#pkg-constants
+// TLSProtocols maps configuration names to TLS versions.
 var TLSProtocols = map[string]uint16{
 	"tls1.0": tls.VersionTLS10,
 	"tls1.1": tls.VersionTLS11,
 	"tls1.2": tls.VersionTLS12,
-	// see tls_go1.13 for TLS 1.3 implementation
+	"tls1.3": tls.VersionTLS13,
 }
 
-// https://golang.org/pkg/crypto/tls/#CurveID
+// TLSCurves maps configuration names to TLS key exchange groups.
 var TLSCurves = map[string]tls.CurveID{
-	"P256": tls.CurveP256,
-	"P384": tls.CurveP384,
-	"P521": tls.CurveP521,
-
-	// Curves added since Go 1.8
-	"X25519": tls.X25519,
+	"P256":           tls.CurveP256,
+	"P384":           tls.CurveP384,
+	"P521":           tls.CurveP521,
+	"X25519":         tls.X25519,
+	"X25519MLKEM768": tls.X25519MLKEM768,
 }
 
-// https://golang.org/pkg/crypto/tls/#ClientAuthType
+// TLSClientAuthTypes maps configuration names to client authentication policies.
 var TLSClientAuthTypes = map[string]tls.ClientAuthType{
 	"NoClientCert":               tls.NoClientCert,
 	"RequestClientCert":          tls.RequestClientCert,

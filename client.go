@@ -351,9 +351,13 @@ func (c *client) upgradeToTLS(tlsConfig *tls.Config) error {
 	if err := tlsConn.Handshake(); err != nil {
 		return err
 	}
-	// convert tlsConn to net.Conn
+	if c.log.IsDebug() {
+		state := tlsConn.ConnectionState()
+		c.log.Debugf("Client %d negotiated %s, key exchange=%v, cipher=%s",
+			c.ID, tls.VersionName(state.Version), state.CurveID, tls.CipherSuiteName(state.CipherSuite))
+	}
 	c.connGuard.Lock()
-	c.conn = net.Conn(tlsConn)
+	c.conn = tlsConn
 	c.connGuard.Unlock()
 	c.bufout.Reset(tlsConn)
 	c.bufin.Reset(tlsConn)
