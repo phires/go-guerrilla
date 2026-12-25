@@ -120,6 +120,10 @@ func (a *AzureBlobProcessor) put(ctx context.Context, id string, body io.Reader,
 			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},
 		},
 	})
+	return azureUploadError(ctx, err)
+}
+
+func azureUploadError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}

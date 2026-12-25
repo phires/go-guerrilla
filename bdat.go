@@ -59,7 +59,7 @@ func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 		reject = r.FailBDATSyntax
 	case c.bdat == bdatFailed || !c.ESMTP || !c.isInTransaction() || len(c.RcptTo) == 0:
 		reject = r.FailBDATSequence
-	case size > maxSize-int64(c.Data.Len()):
+	case size > maxSize-c.bdatBytes:
 		reject = r.FailMessageSizeExceeded
 	}
 
@@ -93,6 +93,13 @@ func (s *server) handleBDAT(c *client, args []byte, crlf bool, maxSize int64) {
 		return
 	}
 	if !last {
+		if c.stream != nil && c.stream.Failed() {
+			c.failBDAT()
+			c.sendResponse(r.FailBackendTransaction, " could not save email")
+			return
+		}
+		// Count input octets independently of buffering or compression.
+		c.bdatBytes += size
 		c.bdat = bdatReceiving
 		if size == 0 {
 			c.countJunk()

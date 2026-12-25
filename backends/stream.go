@@ -3,6 +3,7 @@ package backends
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -13,17 +14,19 @@ import (
 	"time"
 
 	"github.com/phires/go-guerrilla/mail"
+	"github.com/phires/go-guerrilla/response"
 )
 
 // StreamingBackend is an optional extension to Backend. OpenStream returns nil
-// when observation is disabled or unavailable. It must not retain the envelope.
+// for buffered delivery without an observer. It must not retain the envelope.
 type StreamingBackend interface {
 	Backend
 	OpenStream(*mail.Envelope) *Observation
 }
 
 // MessageMetadata is a snapshot taken before the first message byte. StreamID
-// is unique within this process. QueueID may repeat or change during a save.
+// is unique within this process. QueueID is the object ID in stream mode.
+// In hybrid mode it may repeat or change during the classic save.
 type MessageMetadata struct {
 	StreamID                          uint64
 	QueueID, RemoteIP, Helo, MailFrom string
@@ -31,8 +34,8 @@ type MessageMetadata struct {
 	BinaryMIME, ESMTP, TLS            bool
 }
 
-// StreamProcessor observes one message. Forward writes to the next writer.
-// Commit finishes a complete input stream, independently of the SMTP result.
+// StreamProcessor processes one message. Forward writes to the next writer.
+// Commit finishes a complete input stream. Only the last stage may publish it.
 // Abort releases resources on incomplete input or failure, including a failed
 // Commit. Calls are serialized per message. Honor context cancellation and
 // never retain the Write buffer or use the next writer after Commit or Abort.
@@ -43,7 +46,8 @@ type StreamProcessor interface {
 }
 
 // StreamProcessorConstructor opens a fresh processor per message. Constructors
-// can run concurrently for different messages. The last writer is io.Discard.
+// can run concurrently for different messages. The final destination is
+// io.Discard in hybrid mode and the configured object store in stream mode.
 type StreamProcessorConstructor func(context.Context, MessageMetadata, io.Writer) (StreamProcessor, error)
 
 var streamProcessors sync.Map // lower-case name -> StreamProcessorConstructor
@@ -58,6 +62,9 @@ type streamConfig struct {
 	chain        []StreamProcessorConstructor
 	timeout      time.Duration
 	parseHeaders bool
+	store        streamObjectStore
+	limit        int
+	saveTimeout  time.Duration
 }
 
 func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
@@ -72,24 +79,31 @@ func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
 	list, _ := cfg["stream_process"].(string)
 	policy, _ := cfg["stream_error_policy"].(string)
 	timeout, _ := cfg["stream_timeout"].(string)
-	if policy != "" && policy != "observe" {
+	if mode == "stream" {
+		if policy != "" && policy != "required" {
+			return nil, errors.New("processing_mode stream requires stream_error_policy required")
+		}
+		if save, ok := cfg["save_process"]; ok && save != "" {
+			return nil, errors.New("remove save_process when using processing_mode stream")
+		}
+	} else if policy != "" && policy != "observe" {
 		return nil, fmt.Errorf("unsupported stream_error_policy %q, expected observe", policy)
 	}
 	switch mode {
 	case "", "legacy":
 		if strings.TrimSpace(list) != "" {
-			return nil, errors.New("stream_process requires processing_mode hybrid")
+			return nil, errors.New("stream_process requires processing_mode hybrid or stream")
 		}
 		return nil, nil
-	case "hybrid":
+	case "hybrid", "stream":
 		if strings.TrimSpace(list) == "" {
-			return nil, errors.New("processing_mode hybrid requires stream_process")
+			return nil, fmt.Errorf("processing_mode %s requires stream_process", mode)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported processing_mode %q, expected legacy or hybrid", mode)
+		return nil, fmt.Errorf("unsupported processing_mode %q, expected legacy, hybrid or stream", mode)
 	}
 
-	sc := &streamConfig{timeout: 3 * time.Minute}
+	sc := &streamConfig{timeout: 3 * time.Minute, limit: maxObservations}
 	if timeout != "" {
 		d, err := time.ParseDuration(timeout)
 		if err != nil || d <= 0 {
@@ -99,9 +113,23 @@ func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
 	}
 	compressed := false
 	for name := range strings.SplitSeq(list, "|") {
+		if sc.store != nil {
+			return nil, errors.New("the stream storage processor must be last")
+		}
 		name = strings.TrimSpace(name)
 		key := strings.ToLower(name)
 		switch key {
+		case "streams3", "streamazureblob":
+			if mode != "stream" {
+				return nil, errors.New("stream storage requires processing_mode stream")
+			}
+			if key == "streams3" {
+				sc.store = &S3Processor{}
+			} else {
+				sc.store = &AzureBlobProcessor{}
+			}
+			sc.chain = append(sc.chain, streamStorage(sc.store, compressed))
+			continue
 		case "streamcompressor":
 			compressed = true
 		case "streamheadersparser":
@@ -116,6 +144,9 @@ func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
 			return nil, fmt.Errorf("stream processor [%s] not found", name)
 		}
 		sc.chain = append(sc.chain, pc)
+	}
+	if mode == "stream" && sc.store == nil {
+		return nil, errors.New("processing_mode stream requires StreamS3 or StreamAzureBlob as the last processor")
 	}
 	return sc, nil
 }
@@ -154,24 +185,45 @@ func (p *streamPool) shutdown() {
 }
 
 // Observation is the SMTP side of an asynchronous stream. The receiving
-// goroutine owns it and must call exactly one of Finish or Abort.
+// goroutine calls Finish followed by DeliveryResult, or Abort on incomplete input.
 type Observation struct {
-	id     uint64
-	ctx    context.Context
-	cancel context.CancelFunc
-	blocks chan []byte
-	wait   time.Duration
+	id       uint64
+	ctx      context.Context
+	cancel   context.CancelFunc
+	blocks   chan []byte
+	wait     time.Duration
+	delivery *streamDelivery
 }
 
-// OpenStream starts observation without occupying a save or validation worker.
+type streamDelivery struct {
+	id      string
+	timeout time.Duration
+	saved   atomic.Bool
+}
+
+// A required stream must never fall back to buffering or to a no-op save
+// when admission fails. Keep consuming the SMTP frame before reporting 451.
+func refusedDelivery() *Observation {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return &Observation{ctx: ctx, cancel: cancel, blocks: make(chan []byte), delivery: &streamDelivery{}}
+}
+
+// OpenStream starts a stream without occupying a validation worker.
 func (gw *BackendGateway) OpenStream(e *mail.Envelope) *Observation {
 	p := gw.streams.Load()
 	if p == nil || gw.GetState() != BackendStateRunning {
+		if gw.streamOnly.Load() {
+			return refusedDelivery()
+		}
 		return nil
 	}
 	p.mu.Lock()
-	if p.ctx.Err() != nil || p.active >= maxObservations {
+	if p.ctx.Err() != nil || p.active >= p.limit {
 		p.mu.Unlock()
+		if p.store != nil {
+			return refusedDelivery()
+		}
 		Log().Warn("stream observation skipped: no worker available")
 		return nil
 	}
@@ -200,25 +252,34 @@ func (gw *BackendGateway) OpenStream(e *mail.Envelope) *Observation {
 		id: meta.StreamID, ctx: ctx, cancel: cancel,
 		blocks: make(chan []byte, streamQueueSize), wait: streamWaitBudget,
 	}
+	if p.store != nil {
+		meta.QueueID = rand.Text()
+		o.delivery = &streamDelivery{id: meta.QueueID, timeout: p.saveTimeout}
+	}
 	go func() {
 		defer p.wg.Done()
+		defer o.cancel()
 		defer func() {
 			p.mu.Lock()
 			p.active--
 			p.mu.Unlock()
 			if v := recover(); v != nil {
-				Log().WithField("stream_id", meta.StreamID).Errorf("stream observer panic: %v", v)
+				Log().WithField("stream_id", meta.StreamID).Errorf("stream processor panic: %v", v)
 			}
 		}()
-		if err := o.run(p.chain, meta); err != nil && !errors.Is(err, context.Canceled) {
-			Log().WithField("stream_id", meta.StreamID).WithError(err).Warn("stream observation failed")
+		if err := o.run(p.chain, meta); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				Log().WithField("stream_id", meta.StreamID).WithError(err).Warn("message stream failed")
+			}
+		} else if o.delivery != nil {
+			o.delivery.saved.Store(true)
 		}
 	}()
 	return o
 }
 
 // Write never reports a failure to the SMTP reader. No reference to a network
-// buffer or a pooled envelope crosses into the observer goroutine.
+// buffer or a pooled envelope crosses into the processor goroutine.
 func (o *Observation) Write(b []byte) (int, error) {
 	n := len(b)
 	for len(b) > 0 && o.ctx.Err() == nil {
@@ -234,6 +295,14 @@ func (o *Observation) Write(b []byte) (int, error) {
 }
 
 func (o *Observation) enqueue(block []byte) bool {
+	if o.delivery != nil {
+		// Apply backpressure instead of dropping a block or growing the queue.
+		select {
+		case o.blocks <- block:
+		case <-o.ctx.Done():
+		}
+		return true
+	}
 	select {
 	case o.blocks <- block:
 		return true
@@ -254,8 +323,32 @@ func (o *Observation) enqueue(block []byte) bool {
 	}
 }
 
-// Finish signals complete input. SMTP never waits for the observer to finish.
+// Required reports whether this stream owns delivery instead of save_process.
+func (o *Observation) Required() bool { return o.delivery != nil }
+
+// Failed reports a failure already known between BDAT chunks.
+func (o *Observation) Failed() bool {
+	return o.Required() && o.ctx.Err() != nil && !o.delivery.saved.Load()
+}
+
+// Finish signals complete input. Only DeliveryResult can wait for storage.
 func (o *Observation) Finish() { close(o.blocks) }
+
+// DeliveryResult returns nil for hybrid observations. For stream delivery the
+// whole-message deadline remains in effect while the save deadline also runs.
+func (o *Observation) DeliveryResult() Result {
+	d := o.delivery
+	if d == nil {
+		return nil
+	}
+	timer := time.AfterFunc(d.timeout, o.cancel)
+	defer timer.Stop()
+	<-o.ctx.Done()
+	if d.saved.Load() {
+		return NewResult(response.Canned.SuccessMessageQueued, response.SP, d.id)
+	}
+	return NewResult(response.Canned.FailBackendTransaction, " could not save email")
+}
 
 // Abort cancels an incomplete stream, including any queued blocks.
 func (o *Observation) Abort() { o.cancel() }
@@ -265,9 +358,9 @@ func (o *Observation) run(chain []StreamProcessorConstructor, meta MessageMetada
 	// each processor can flush its remaining output into the next one.
 	opened := make([]StreamProcessor, len(chain))
 	defer func() {
-		o.cancel()
 		for _, p := range opened {
 			if p != nil {
+				o.cancel()
 				abortProcessor(p)
 			}
 		}

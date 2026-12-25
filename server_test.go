@@ -2476,6 +2476,19 @@ func captureSessionWith(t *testing.T, sc *ServerConfig, backendConfig backends.B
 			})
 		}
 	})
+	w, r, wg, _ = mailSessionWith(t, sc, backendConfig)
+	mails = func() []capturedMail {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]capturedMail(nil), saved...)
+	}
+	return w, r, wg, mails
+}
+
+// mailSessionWith also exposes the client for inspecting its buffer after
+// the session has ended, including for delivery without a save_process.
+func mailSessionWith(t *testing.T, sc *ServerConfig, backendConfig backends.BackendConfig) (w *textproto.Writer, r *textproto.Reader, wg *sync.WaitGroup, c *client) {
+	t.Helper()
 	// no TLS in these sessions, so the server doesn't need the test certificate
 	sc.TLS.StartTLSOn = false
 	mainlog, logOpenError := log.GetLogger(sc.LogFile, "debug")
@@ -2511,12 +2524,7 @@ func captureSessionWith(t *testing.T, sc *ServerConfig, backendConfig backends.B
 	if _, err := r.ReadLine(); err != nil {
 		t.Fatal("no greeting from server:", err)
 	}
-	mails = func() []capturedMail {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]capturedMail(nil), saved...)
-	}
-	return w, r, wg, mails
+	return w, r, wg, client
 }
 
 // expectReply sends a command and fails the test unless the reply starts with

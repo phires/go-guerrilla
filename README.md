@@ -350,9 +350,82 @@ the SMTP delivery reply. To switch back, remove the four settings above.
   `stream_timeout` covers three minutes from the start of receipt, independently
   of `gw_save_timeout`.
 * An observation can finish even if the subsequent save fails. Use this mode
-  for diagnostics. A stream-only mode and mandatory observers are unsupported.
+  for diagnostics. For direct delivery, use [stream mode](#streaming-directly-to-object-storage).
 
-#### Parsing headers and compressing the stream
+### Streaming directly to object storage
+
+Set `processing_mode` to `stream` to store incoming mail without accumulating
+the message in `Envelope.Data`. Remove `save_process` and end `stream_process`
+with exactly one of `StreamS3` or `StreamAzureBlob`. The usual `validate_process`
+still runs at RCPT time. The server rejects a mixed save configuration at startup.
+The default mode remains `legacy`.
+
+For S3, configure [the bucket and credentials](#saving-email-to-s3) and allow
+the daemon to abort incomplete multipart uploads (`s3:AbortMultipartUpload`).
+
+```json
+{
+    "backend_config": {
+        "processing_mode": "stream",
+        "stream_process": "StreamChecksum|StreamS3",
+        "save_workers_size": 4,
+        "stream_timeout": "3m",
+        "gw_save_timeout": "30s",
+        "s3_endpoint": "s3.amazonaws.com",
+        "s3_bucket_name": "example-incoming-mail",
+        "s3_region": "eu-central-1",
+        "s3_prefix": "inbox/"
+    }
+}
+```
+
+For Azure, use [the same account and credentials as AzureBlob](#saving-email-to-azure-blob-storage).
+This example also compresses the message.
+
+```json
+{
+    "backend_config": {
+        "processing_mode": "stream",
+        "stream_process": "StreamHeadersParser|StreamCompressor|StreamAzureBlob",
+        "save_workers_size": 4,
+        "azure_storage_account": "mymailstorage",
+        "azure_container": "incoming-mails",
+        "azure_prefix": "inbox/"
+    }
+}
+```
+
+Each transaction creates one object under the configured prefix, even with
+multiple recipients. The final SMTP `250` includes the new random ID used in
+the object name. The input follows the same DATA and BDAT rules as hybrid
+mode. There is no classic `Header` or `Hasher` step. Objects have content type
+`message/rfc822`, or `application/zlib` when using `StreamCompressor`.
+
+* Each active delivery queues up to eight 32 KiB blocks. The storage processor
+  buffers up to 5 MiB for S3 or 1 MiB for Azure, staging each full block during
+  receipt. Shorter messages use one PUT at completion. Allow extra memory for
+  the SDK, part metadata and optional processors. `StreamHeadersParser` can
+  buffer about 10 MiB of headers and parses up to 1,000 fields.
+* `save_workers_size` limits concurrent deliveries from the first DATA or BDAT
+  read through completion (default 1). A full queue slows the SMTP reader.
+  `stream_timeout` covers the entire stream (default 3 minutes). Once input
+  ends, `gw_save_timeout` also limits the remaining wait (default 30 seconds).
+* Only the DATA terminator or `BDAT LAST` triggers publication. Earlier BDAT
+  replies acknowledge individual chunks. Incomplete input or RSET cancels
+  the upload. The gateway attempts to abort S3 multipart uploads and leaves
+  uncommitted Azure blocks to expire.
+* The only supported `stream_error_policy` here is `required` (the default).
+  The server waits for storage confirmation before accepting the message.
+  A busy gateway, processor failure, name conflict or upload timeout returns
+  `451` without falling back to a buffered save. After a BDAT failure send
+  RSET before starting another message. A retry can create a second object
+  if confirmation of a successful write was lost.
+
+When switching between buffered and stream delivery, let active transfers
+finish before reloading the backend. A BDAT transaction interrupted by the
+switch receives `451` and must be retried from the beginning.
+
+### Parsing headers and compressing the stream
 
 For a checksum of the original message and a byte count of the compressed
 message, add these settings to your existing `backend_config`.
@@ -374,11 +447,11 @@ Configure this parser at most once, before `StreamCompressor`.
 `StreamCompressor` writes one zlib stream at `BestSpeed` across all blocks
 of a message. The next processor receives compressed bytes, including the
 final zlib checksum on completion. To measure the original size instead,
-place `StreamMetrics` before the compressor. The gateway discards the output
-of the last stream processor. The classic save chain still receives the
-original message and controls its own storage format.
+place `StreamMetrics` before the compressor. In hybrid mode the gateway
+discards the final stream output and the classic save chain still receives
+the original message. In stream mode the storage processor saves the output.
 
-#### Custom stream processors
+### Custom stream processors
 
 To add a processor, register a [StreamProcessorConstructor](backends/stream.go)
 with `Daemon.AddStreamProcessor` before startup. The gateway creates a new
@@ -400,7 +473,8 @@ the error is available at the latest during downstream `Commit`.
 
 ### Object storage
 
-Put `S3` or `AzureBlob` last in the save chain. Each SMTP transaction writes one
+For buffered delivery in legacy or hybrid mode, put `S3` or `AzureBlob` last
+in `save_process`. Each SMTP transaction writes one
 `message/rfc822` object, even with multiple recipients. The object contains
 the headers and body as received by the backend, including MIME attachments.
 `DATA` removes dot-stuffing and normalizes line endings to LF.

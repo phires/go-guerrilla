@@ -7,11 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/phires/go-guerrilla/log"
+	"github.com/phires/go-guerrilla/mail"
 	"github.com/sirupsen/logrus"
 )
 
@@ -23,6 +28,13 @@ func TestStreamConfiguration(t *testing.T) {
 	}
 	for _, cfg := range []BackendConfig{
 		{"processing_mode": "stream"},
+		{"processing_mode": "stream", "stream_process": "StreamMetrics"},
+		{"processing_mode": "stream", "stream_process": "StreamS3|StreamChecksum"},
+		{"processing_mode": "stream", "stream_process": "StreamAzureBlob|StreamS3"},
+		{"processing_mode": "stream", "stream_process": "StreamS3", "save_process": "Debugger"},
+		{"processing_mode": "stream", "stream_process": "StreamAzureBlob", "stream_error_policy": "observe"},
+		{"processing_mode": "legacy", "stream_error_policy": "required"},
+		{"processing_mode": "hybrid", "stream_process": "StreamAzureBlob"},
 		{"processing_mode": "hybrid"},
 		{"processing_mode": true},
 		{"stream_process": "StreamChecksum"},
@@ -34,10 +46,79 @@ func TestStreamConfiguration(t *testing.T) {
 		{"processing_mode": "hybrid", "stream_process": "StreamMetrics", "stream_timeout": "0s"},
 		{"processing_mode": "hybrid", "stream_process": "StreamMetrics", "stream_timeout": 5},
 	} {
+		if _, err := parseStreamConfig(cfg); err == nil {
+			t.Errorf("parsed invalid stream configuration %v", cfg)
+		}
 		gw := &BackendGateway{}
 		if err := gw.Initialize(cfg); err == nil || gw.GetState() != BackendStateError {
 			t.Errorf("accepted invalid stream configuration %v", cfg)
 		}
+	}
+}
+
+func TestStreamDeliveryCapacityAndReload(t *testing.T) {
+	var puts atomic.Int32
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "aws-chunked" {
+			body = httputil.NewChunkedReader(body)
+		}
+		n, err := io.Copy(io.Discard, body)
+		if r.Method != http.MethodPut || n != 0 || err != nil {
+			t.Errorf("unexpected request: %s (%d bytes, %v)", r.Method, n, err)
+		}
+		puts.Add(1)
+	}))
+	t.Cleanup(store.Close)
+	cfg := s3TestConfig(store)
+	delete(cfg, "save_process")
+	cfg["processing_mode"] = "stream"
+	cfg["stream_process"] = "streams3"
+	cfg["stream_error_policy"] = "required"
+	cfg["save_workers_size"] = 1
+	gw := startObjectBackend(t, cfg).(*BackendGateway)
+	e := mail.NewEnvelope("127.0.0.1", 1)
+	first := gw.OpenStream(e)
+	if first == nil || !first.Required() || first.Failed() {
+		t.Fatal("first delivery was not admitted")
+	}
+	if err := gw.ValidateRcpt(e); err != nil {
+		t.Fatalf("validation failed while receiving mail: %v", err)
+	}
+	// A buffered transaction from before a reload must never go through
+	// the no-op save stack of a stream-only backend.
+	if res := gw.Process(e, TaskSaveMail); res.Code() != 451 {
+		t.Fatalf("buffered save returned %v", res)
+	}
+	checkRefused := func(o *Observation) {
+		t.Helper()
+		if o == nil || !o.Required() || !o.Failed() {
+			t.Fatal("expected a failed delivery without buffered fallback")
+		}
+		if n, err := o.Write([]byte("body")); n != 4 || err != nil {
+			t.Fatalf("failed to drain input: %d, %v", n, err)
+		}
+		o.Finish()
+		if res := o.DeliveryResult(); res.Code() != 451 {
+			t.Fatalf("failed delivery returned %v", res)
+		}
+	}
+	checkRefused(gw.OpenStream(e))
+	if err := gw.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	checkRefused(gw.OpenStream(e))
+	if err := gw.Reinitialize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Start(); err != nil {
+		t.Fatal(err)
+	}
+	checkRefused(first)
+	next := gw.OpenStream(e)
+	next.Finish()
+	if res := next.DeliveryResult(); res.Code() != 250 || next.Failed() || puts.Load() != 1 {
+		t.Fatalf("delivery after restart: %v, %d uploads", res, puts.Load())
 	}
 }
 

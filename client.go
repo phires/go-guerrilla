@@ -76,6 +76,7 @@ type client struct {
 	replyClass   byte
 	state        ClientState
 	bdat         bdatState
+	bdatBytes    int64
 	stream       *backends.Observation
 	messagesSent int
 	// xclientReceived is set once the session has seen an XCLIENT command; only one is honoured
@@ -192,7 +193,7 @@ func (c *client) countReply() (tooMany bool) {
 }
 
 // messageWriter runs after SMTP framing. Only the first accepted chunk can
-// open an observation, even if a backend reload occurs between BDAT commands.
+// open a stream, even if a backend reload occurs between BDAT commands.
 func (c *client) messageWriter(b backends.Backend) io.Writer {
 	if c.bdat == bdatIdle {
 		if sb, ok := b.(backends.StreamingBackend); ok {
@@ -200,6 +201,9 @@ func (c *client) messageWriter(b backends.Backend) io.Writer {
 		}
 	}
 	if c.stream != nil {
+		if c.stream.Required() {
+			return c.stream
+		}
 		return io.MultiWriter(&c.Data, c.stream)
 	}
 	return &c.Data
@@ -217,6 +221,7 @@ func (c *client) abortStream() {
 func (c *client) resetTransaction() {
 	c.abortStream()
 	c.bdat = bdatIdle
+	c.bdatBytes = 0
 	c.Envelope.ResetTransaction()
 }
 
@@ -338,6 +343,7 @@ func (c *client) init(conn net.Conn, clientID uint64, ep *mail.Pool) {
 	// reset session data
 	c.state = 0
 	c.bdat = bdatIdle
+	c.bdatBytes = 0
 	c.killedAt.Store(0)
 	c.killedGuard.Lock()
 	c.KilledAt = time.Time{} // deprecated, kept in sync for API compatibility

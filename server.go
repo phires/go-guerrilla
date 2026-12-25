@@ -1212,14 +1212,18 @@ func (s *server) handleClient(client *client) {
 // finishMessage submits a complete DATA or BDAT message once, sends the
 // backend reply and releases the transaction. A failed BDAT also needs RSET.
 func (s *server) finishMessage(client *client) bool {
+	var res backends.Result
 	if client.stream != nil {
 		client.stream.Finish()
+		res = client.stream.DeliveryResult()
 		client.stream = nil
 	}
 	// what belongs to the connection, the transaction ends here either way
 	state := client.sessionState()
 	state.mailFrom, state.rcptTo, state.binaryMIME = mail.Address{}, nil, false
-	res := s.backend().Process(client.Envelope, backends.TaskSaveMail)
+	if res == nil {
+		res = s.backend().Process(client.Envelope, backends.TaskSaveMail)
+	}
 	success := res.Code() < 300
 	if success {
 		client.messagesSent++

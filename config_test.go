@@ -11,6 +11,22 @@ import (
 	"github.com/phires/go-guerrilla/tests/testcert"
 )
 
+func TestStreamingBackendDefaults(t *testing.T) {
+	for _, mode := range []string{"legacy", "hybrid", "stream"} {
+		cfg := AppConfig{BackendConfig: backends.BackendConfig{"processing_mode": mode}}
+		if err := cfg.setBackendDefaults(); err != nil {
+			t.Fatal(err)
+		}
+		if save, ok := cfg.BackendConfig["save_process"]; mode == "stream" {
+			if ok {
+				t.Errorf("stream mode received an implicit save_process %v", save)
+			}
+		} else if save != "HeadersParser|Header|Debugger" {
+			t.Errorf("%s default save_process changed to %v", mode, save)
+		}
+	}
+}
+
 // a configuration file with a dummy backend
 
 var configJsonA = `

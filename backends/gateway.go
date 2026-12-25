@@ -43,6 +43,7 @@ type BackendGateway struct {
 	validators     []Processor
 	streamConfig   *streamConfig
 	streams        atomic.Pointer[streamPool]
+	streamOnly     atomic.Bool
 
 	// controls access to the gateway's configuration and worker set
 	sync.Mutex
@@ -236,6 +237,11 @@ func (gw *BackendGateway) Process(e *mail.Envelope, task SelectTask) Result {
 	if gw.GetState() != BackendStateRunning || gw.isShuttingDown() {
 		return NewResult(response.Canned.FailBackendNotRunning, response.SP, gw.GetState())
 	}
+	// A buffered transaction may have started before a backend reload. Never
+	// acknowledge it through the empty save stack of a stream-only gateway.
+	if task == TaskSaveMail && gw.streamOnly.Load() {
+		return NewResult(response.Canned.FailBackendTransaction, " stream delivery required")
+	}
 	// borrow a workerMsg from the pool
 	workerMsg := workerMsgPool.Get().(*workerMsg)
 	workerMsg.reset(e, task)
@@ -403,6 +409,13 @@ func (gw *BackendGateway) Shutdown() error {
 		// nothing reads the conveyor from here on, so answer whatever is still
 		// queued rather than leaving those callers to wait out their timeout
 		gw.drainConveyor()
+		if gw.streamConfig != nil {
+			if shutdown, ok := gw.streamConfig.store.(processorShutdowner); ok {
+				if err := shutdown.Shutdown(); err != nil {
+					return err
+				}
+			}
+		}
 		// call shutdown on all processor shutdowners
 		if err := Svc.shutdown(); err != nil {
 			return err
@@ -511,6 +524,15 @@ func (gw *BackendGateway) Initialize(cfg BackendConfig) error {
 	if err := Svc.initialize(cfg); err != nil {
 		gw.setState(BackendStateError)
 		return err
+	}
+	gw.streamOnly.Store(gw.streamConfig != nil && gw.streamConfig.store != nil)
+	if gw.streamOnly.Load() {
+		gw.streamConfig.limit = workersSize
+		gw.streamConfig.saveTimeout = gw.saveTimeout()
+		if err := gw.streamConfig.store.Initialize(cfg); err != nil {
+			gw.setState(BackendStateError)
+			return err
+		}
 	}
 	if gw.conveyor == nil {
 		gw.conveyor = make(chan *workerMsg, workersSize)

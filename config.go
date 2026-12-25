@@ -388,7 +388,7 @@ func (c *AppConfig) setBackendDefaults() error {
 			"primary_mail_host":  h,
 		}
 	} else {
-		if _, ok := c.BackendConfig["save_process"]; !ok {
+		if _, ok := c.BackendConfig["save_process"]; !ok && c.BackendConfig["processing_mode"] != "stream" {
 			c.BackendConfig["save_process"] = "HeadersParser|Header|Debugger"
 		}
 		if _, ok := c.BackendConfig["primary_mail_host"]; !ok {
