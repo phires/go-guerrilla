@@ -208,10 +208,9 @@ func TestTLSClientAuth(t *testing.T) {
 	}
 }
 
-// startTLS runs a session up to and through STARTTLS against a server with the
-// config sc, as a client that uses clientConfig. It returns the error that kept
-// the client from talking to the server over TLS, nil if it could.
-func startTLS(t *testing.T, sc *ServerConfig, clientConfig *tls.Config) error {
+// smtpTLS runs a session through STARTTLS or implicit TLS and a NOOP, then
+// returns the parameters negotiated by the client and the server.
+func smtpTLS(t *testing.T, sc *ServerConfig, clientConfig *tls.Config) (tls.ConnectionState, error) {
 	t.Helper()
 	server, mainlog, err := testServer(t, sc)
 	if err != nil {
@@ -245,7 +244,8 @@ func startTLS(t *testing.T, sc *ServerConfig, clientConfig *tls.Config) error {
 	}()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	r := textproto.NewReader(bufio.NewReader(conn))
+	buf := bufio.NewReader(conn)
+	r := textproto.NewReader(buf)
 	expect := func(what, prefix string) {
 		t.Helper()
 		for {
@@ -261,29 +261,166 @@ func startTLS(t *testing.T, sc *ServerConfig, clientConfig *tls.Config) error {
 			}
 		}
 	}
-	expect("greeting", "220 ")
-	_, _ = fmt.Fprint(conn, "EHLO client.example.net\r\n")
-	expect("EHLO", "250 ")
-	_, _ = fmt.Fprint(conn, "STARTTLS\r\n")
-	expect("STARTTLS", "220 ")
+	if !sc.TLS.AlwaysOn {
+		expect("greeting", "220 ")
+		_, _ = fmt.Fprint(conn, "EHLO client.example.net\r\n")
+		expect("EHLO", "250 ")
+		_, _ = fmt.Fprint(conn, "STARTTLS\r\n")
+		expect("STARTTLS", "220 ")
+	}
 
 	tlsConn := tls.Client(conn, clientConfig)
 	if err := tlsConn.Handshake(); err != nil {
-		return err
+		return tls.ConnectionState{}, err
+	}
+	buf.Reset(tlsConn)
+	if sc.TLS.AlwaysOn {
+		expect("greeting", "220 ")
 	}
 	// With TLS 1.3 the client is done with the handshake before the server has
 	// looked at its certificate. What the server made of it shows on the first read.
 	if _, err := fmt.Fprint(tlsConn, "NOOP\r\n"); err != nil {
-		return err
+		return tls.ConnectionState{}, err
 	}
-	line, err := bufio.NewReader(tlsConn).ReadString('\n')
+	line, err := r.ReadLine()
 	if err != nil {
-		return err
+		return tls.ConnectionState{}, err
 	}
 	if !strings.HasPrefix(line, "2") {
-		return fmt.Errorf("unexpected reply to NOOP inside TLS: %q", line)
+		return tls.ConnectionState{}, fmt.Errorf("unexpected reply to NOOP inside TLS: %q", line)
 	}
-	return nil
+	return tlsConn.ConnectionState(), nil
+}
+
+func TestTLSKeyExchange(t *testing.T) {
+	p := newTestPKI(t)
+	hybrid := []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384}
+	for _, tc := range []struct {
+		name     string
+		implicit bool
+		curves   []string
+		offered  []tls.CurveID
+		want     tls.CurveID
+	}{
+		{"STARTTLS defaults", false, nil, hybrid, tls.X25519MLKEM768},
+		{"implicit TLS defaults", true, nil, hybrid, tls.X25519MLKEM768},
+		{"classical client", false, nil, []tls.CurveID{tls.CurveP384}, tls.CurveP384},
+		{"classical server policy", false, []string{"P384"}, hybrid, tls.CurveP384},
+		{"explicit hybrid group", false, []string{"P384", "X25519MLKEM768"}, hybrid, tls.X25519MLKEM768},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := p.serverConfig(t)
+			sc.TLS.AlwaysOn, sc.TLS.StartTLSOn = tc.implicit, !tc.implicit
+			sc.TLS.Curves = tc.curves
+			state, err := smtpTLS(t, sc, &tls.Config{
+				RootCAs: p.caPool, ServerName: "mx.example.com", CurvePreferences: tc.offered,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Version != tls.VersionTLS13 || state.CurveID != tc.want {
+				t.Fatalf("negotiated %s with %v, want TLS 1.3 with %v", tls.VersionName(state.Version), state.CurveID, tc.want)
+			}
+			logged, err := os.ReadFile(sc.LogFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(logged), "key exchange="+tc.want.String()) {
+				t.Errorf("negotiated group missing from debug log: %s", logged)
+			}
+		})
+	}
+}
+
+func TestTLSCipherNames(t *testing.T) {
+	for name, want := range map[string]uint16{
+		"TLS_AES_128_GCM_SHA256":                      tls.TLS_AES_128_GCM_SHA256,
+		"TLS_AES_256_GCM_SHA384":                      tls.TLS_AES_256_GCM_SHA384,
+		"TLS_CHACHA20_POLY1305_SHA256":                tls.TLS_CHACHA20_POLY1305_SHA256,
+		"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305":        tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256": tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305":      tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+	} {
+		if got := TLSCiphers[name]; got != want {
+			t.Errorf("TLSCiphers[%q] = %x, want %x", name, got, want)
+		}
+	}
+}
+
+func TestTLSRejectsInsecureCipherSuites(t *testing.T) {
+	p := newTestPKI(t)
+	for _, suite := range tls.InsecureCipherSuites() {
+		t.Run(suite.Name, func(t *testing.T) {
+			if _, ok := TLSCiphers[suite.Name]; ok {
+				t.Error("insecure suite is listed as an available cipher")
+			}
+			sc := p.serverConfig(t)
+			sc.TLS.Ciphers = []string{suite.Name}
+			if err := sc.Validate(); err == nil || !strings.Contains(err.Error(), suite.Name) {
+				t.Errorf("Validate should reject %s, got %v", suite.Name, err)
+			}
+			if _, _, err := testServer(t, sc); err == nil || !strings.Contains(err.Error(), suite.Name) {
+				t.Errorf("newServer should reject %s, got %v", suite.Name, err)
+			}
+		})
+	}
+}
+
+func TestTLSInsecureCipherReload(t *testing.T) {
+	p := newTestPKI(t)
+	sc := p.serverConfig(t)
+	sc.ListenInterface = "127.0.0.1:0"
+	sc.TLS.AlwaysOn, sc.TLS.StartTLSOn = true, false
+	const allowed = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+	const rejected = "TLS_RSA_WITH_RC4_128_SHA"
+	sc.TLS.Ciphers = []string{allowed}
+	d := Daemon{Config: &AppConfig{LogFile: sc.LogFile, Servers: []ServerConfig{*sc}}}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Shutdown)
+	s, err := d.g.(*guerrilla).findServer(sc.ListenInterface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.tlsConfigStore.Load().(*tls.Config)
+	sc.TLS.Ciphers = []string{allowed, rejected}
+	err = d.ReloadConfig(AppConfig{LogFile: sc.LogFile, Servers: []ServerConfig{*sc}})
+	if err == nil || !strings.Contains(err.Error(), rejected) {
+		t.Fatalf("reload should reject the entire mixed list, got %v", err)
+	}
+	if got := d.Config.Servers[0].TLS.Ciphers; len(got) != 1 || got[0] != allowed || s.tlsConfigStore.Load() != before {
+		t.Fatal("rejected reload changed the active TLS settings")
+	}
+
+	// A new TLS 1.2 connection must still negotiate the configured suite.
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", s.getListener().Addr().String(), &tls.Config{
+		RootCAs: p.caPool, ServerName: "mx.example.com", MaxVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := tls.CipherSuiteName(conn.ConnectionState().CipherSuite); got != allowed {
+		t.Fatalf("negotiated %s after rejected reload, want %s", got, allowed)
+	}
+}
+
+func TestTLSDefaultMinimum(t *testing.T) {
+	p := newTestPKI(t)
+	for _, v := range []uint16{tls.VersionTLS11, tls.VersionTLS12} {
+		t.Run(tls.VersionName(v), func(t *testing.T) {
+			_, err := smtpTLS(t, p.serverConfig(t), &tls.Config{
+				RootCAs: p.caPool, ServerName: "mx.example.com", MinVersion: v, MaxVersion: v,
+			})
+			if v == tls.VersionTLS11 && err == nil {
+				t.Fatal("server accepted TLS 1.1 by default")
+			}
+			if v == tls.VersionTLS12 && err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 // root_cas_file holds the CAs that client certificates are verified against, and
@@ -345,7 +482,7 @@ func TestTLSClientAuthHandshake(t *testing.T) {
 			case selfSigned:
 				present(&p.selfSigned)
 			}
-			err := startTLS(t, sc, clientConfig)
+			_, err := smtpTLS(t, sc, clientConfig)
 			if c.accepted && err != nil {
 				t.Errorf("expected the client to be accepted, got: %v", err)
 			}
@@ -425,7 +562,7 @@ func TestTLSUnknownNamesAreReported(t *testing.T) {
 	}
 	// what is known was applied, what isn't was left out
 	c := server.tlsConfigStore.Load().(*tls.Config)
-	if c.MinVersion != tls.VersionTLS10 || c.MaxVersion != tls.VersionTLS13 {
+	if c.MinVersion != tls.VersionTLS12 || c.MaxVersion != tls.VersionTLS13 {
 		t.Errorf("unexpected versions: min %x, max %x", c.MinVersion, c.MaxVersion)
 	}
 	if len(c.CipherSuites) != 1 || c.CipherSuites[0] != tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 {

@@ -114,7 +114,8 @@ Getting started
 
 #### Dependencies
 
-Go-Guerrilla uses Go Modules for dependency management.
+Go-Guerrilla requires Go 1.25 or later and uses Go Modules for dependency management.
+Build with a current, patched Go release to pick up TLS updates.
 
 To build the binary run:
 
@@ -128,8 +129,9 @@ See the [build notes](https://github.com/phires/go-guerrilla/wiki/Build-Notes) f
 Next, copy the `goguerrilla.conf.sample` file to `goguerrilla.conf.json`.
 Replace the example domains in `allowed_hosts` with the domains you receive
 mail for and set `host_name` and `primary_mail_host` to your server's hostname.
-You may need to customize the `pid_file` setting to somewhere local, 
-and also set `tls_always_on` to false if you don't have a valid certificate setup yet. 
+Choose a writable path for `pid_file`. Set `tls.private_key_file` and
+`tls.public_key_file` to your key and certificate chain. For local testing
+without a certificate, set both `start_tls_on` and `tls_always_on` to false.
 
 Next, run your server like this:
 
@@ -249,6 +251,32 @@ Use one line of printable ASCII or tabs. The full greeting, including the code,
 hostname and CRLF, must fit in 512 bytes. Changes apply to new connections
 after a configuration reload. HELO, EHLO and STARTTLS replies are independent
 of this setting.
+
+### TLS and post-quantum key exchange
+
+Each listener uses the same TLS settings for STARTTLS (`start_tls_on`) and
+implicit TLS (`tls_always_on`). STARTTLS lets the sender choose whether to
+upgrade. Implicit TLS starts the handshake before the SMTP greeting.
+
+* With `tls.protocols` omitted, the minimum is now TLS 1.2 and Go chooses the
+  highest version both sides support. An explicit list sets the minimum and
+  optionally the maximum. The sample STARTTLS listener requires TLS 1.3
+  (`"protocols": ["tls1.3"]`) for encrypted sessions.
+* Omit `tls.curves` to use [Go's default key exchange groups](https://pkg.go.dev/crypto/tls#Config).
+  TLS 1.3 can then negotiate hybrid `X25519MLKEM768` with compatible senders.
+  Other senders can still use classical key exchange. If you copied an older
+  sample, remove its classical-only `curves` list and any TLS 1.2 maximum.
+  An explicit list replaces Go's defaults and can include `X25519MLKEM768`.
+* Omit `tls.ciphers` to use Go's defaults. This setting only controls TLS 1.2
+  and earlier. Go selects TLS 1.3 cipher suites automatically. If any entry
+  appears in [Go's insecure cipher suite list](https://pkg.go.dev/crypto/tls#InsecureCipherSuites),
+  the listener rejects the configuration, even if other entries are valid.
+  Remove those entries before upgrading. A rejected reload keeps the previous
+  TLS settings active.
+
+At debug level, look for `key exchange=X25519MLKEM768` to confirm a hybrid
+handshake. This protects the connection to this listener. Certificate
+signatures and end-to-end message encryption are separate concerns.
 
 ### Other topics
 

@@ -2,7 +2,6 @@ package guerrilla
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -197,19 +196,18 @@ func newServer(sc *ServerConfig, b backends.Backend, mainlog log.Logger) (*serve
 func (s *server) configureTLS() error {
 	sConfig := s.configStore.Load().(ServerConfig)
 	if sConfig.TLS.AlwaysOn || sConfig.TLS.StartTLSOn {
+		if err := sConfig.TLS.validateCiphers(); err != nil {
+			return err
+		}
 		cert, err := tls.LoadX509KeyPair(sConfig.TLS.PublicKeyFile, sConfig.TLS.PrivateKeyFile)
 		if err != nil {
 			return fmt.Errorf("error while loading the certificate: %s", err)
 		}
 		tlsConfig := &tls.Config{
 			Certificates: []tls.Certificate{cert},
-			ServerName:   sConfig.Hostname,
-			MinVersion:   tls.VersionTLS10, // #nosec G402 -- we need to keep at least TLS1.0 for backward compatibility
+			MinVersion:   tls.VersionTLS12,
 		}
-		// A name that we don't know is ignored, which leaves the server with other
-		// settings than the config asks for: a misspelled minimum version leaves it
-		// at TLS 1.0. Deprecated behaviour, kept so that existing configs keep
-		// working. An upcoming version will refuse the config instead.
+		// Keep warning about unknown names until the announced validation change.
 		unknown := func(option, name string) {
 			s.log().Warnf("DEPRECATED: server [%s] has the unknown name %q in tls.%s, it is ignored. "+
 				"An upcoming version will refuse to start with a name it does not know.",
@@ -229,22 +227,18 @@ func (s *server) configureTLS() error {
 				unknown("protocols", sConfig.TLS.Protocols[1])
 			}
 		}
-		if len(sConfig.TLS.Ciphers) > 0 {
-			for _, val := range sConfig.TLS.Ciphers {
-				if c, ok := TLSCiphers[val]; ok {
-					tlsConfig.CipherSuites = append(tlsConfig.CipherSuites, c)
-				} else {
-					unknown("ciphers", val)
-				}
+		for _, name := range sConfig.TLS.Ciphers {
+			if id, ok := TLSCiphers[name]; ok {
+				tlsConfig.CipherSuites = append(tlsConfig.CipherSuites, id)
+			} else {
+				unknown("ciphers", name)
 			}
 		}
-		if len(sConfig.TLS.Curves) > 0 {
-			for _, val := range sConfig.TLS.Curves {
-				if c, ok := TLSCurves[val]; ok {
-					tlsConfig.CurvePreferences = append(tlsConfig.CurvePreferences, c)
-				} else {
-					unknown("curves", val)
-				}
+		for _, name := range sConfig.TLS.Curves {
+			if id, ok := TLSCurves[name]; ok {
+				tlsConfig.CurvePreferences = append(tlsConfig.CurvePreferences, id)
+			} else {
+				unknown("curves", name)
 			}
 		}
 		clientAuth, clientCAs, warning, err := sConfig.TLS.clientAuth()
@@ -255,15 +249,7 @@ func (s *server) configureTLS() error {
 			s.log().Warnf("server [%s]: %s", sConfig.ListenInterface, warning)
 		}
 		tlsConfig.ClientAuth = clientAuth
-		// ClientCAs is what a server verifies the certificates of its clients
-		// against. This used to be assigned to RootCAs, which is the client's side
-		// of it - what a client verifies a server with - and has no effect on a
-		// server: root_cas_file was ignored and client certificates were checked
-		// against the system's root CAs.
 		tlsConfig.ClientCAs = clientCAs
-		// Deprecated TLS 1.3
-		//tlsConfig.PreferServerCipherSuites = sConfig.TLS.PreferServerCipherSuites
-		tlsConfig.Rand = rand.Reader
 		s.tlsConfigStore.Store(tlsConfig)
 	}
 	return nil
