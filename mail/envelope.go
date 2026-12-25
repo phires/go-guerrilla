@@ -215,7 +215,12 @@ func (e *Envelope) ParseHeaders() error {
 	if err != nil {
 		return err
 	}
+	return e.decodeHeader(header)
+}
+
+func (e *Envelope) decodeHeader(header []byte) error {
 	headerReader := textproto.NewReader(bufio.NewReader(bytes.NewReader(header)))
+	var err error
 	e.Header, err = headerReader.ReadMIMEHeader()
 	if err == nil || err == io.EOF {
 		if subject, ok := e.Header["Subject"]; ok {
@@ -225,11 +230,27 @@ func (e *Envelope) ParseHeaders() error {
 	return err
 }
 
-// DATA normalizes CRLF to LF, BDAT preserves the original line endings.
-// Stop at the first empty line in either format, before counting it or any
-// part of the body towards the field limit.
+var errHeaderNotFound = errors.New("header not found")
+
+// headerFields counts fields rather than continuation lines. DATA normalizes
+// CRLF to LF, BDAT preserves the original line endings.
+type headerFields struct{ count int }
+
+func (fields *headerFields) end(line []byte) (bool, error) {
+	if len(line) == 0 || (len(line) == 1 && line[0] == '\r') {
+		return true, nil
+	}
+	if line[0] != ' ' && line[0] != '\t' {
+		fields.count++
+		if fields.count > maxHeaderFields {
+			return false, fmt.Errorf("%w: more than %d", ErrTooManyHeaderFields, maxHeaderFields)
+		}
+	}
+	return false, nil
+}
+
 func messageHeader(buf []byte) ([]byte, error) {
-	fields := 0
+	var fields headerFields
 	for start := 0; start < len(buf); {
 		n := bytes.IndexByte(buf[start:], '\n')
 		if n < 0 {
@@ -237,17 +258,13 @@ func messageHeader(buf []byte) ([]byte, error) {
 		}
 		line := buf[start : start+n]
 		start += n + 1
-		if len(line) == 0 || (len(line) == 1 && line[0] == '\r') {
+		if end, err := fields.end(line); err != nil {
+			return nil, err
+		} else if end {
 			return buf[:start], nil
 		}
-		if line[0] != ' ' && line[0] != '\t' {
-			fields++
-			if fields > maxHeaderFields {
-				return nil, fmt.Errorf("%w: more than %d", ErrTooManyHeaderFields, maxHeaderFields)
-			}
-		}
 	}
-	return nil, errors.New("header not found")
+	return nil, errHeaderNotFound
 }
 
 // Len returns the number of bytes that would be in the reader returned by NewReader()

@@ -28,6 +28,8 @@ func TestStreamConfiguration(t *testing.T) {
 		{"stream_process": "StreamChecksum"},
 		{"processing_mode": "hybrid", "stream_process": "StreamChecksum|"},
 		{"processing_mode": "hybrid", "stream_process": "Hasher"},
+		{"processing_mode": "hybrid", "stream_process": "StreamCompressor|streamheadersparser"},
+		{"processing_mode": "hybrid", "stream_process": "StreamHeadersParser|StreamHeadersParser"},
 		{"processing_mode": "hybrid", "stream_process": "StreamMetrics", "stream_error_policy": "required"},
 		{"processing_mode": "hybrid", "stream_process": "StreamMetrics", "stream_timeout": "0s"},
 		{"processing_mode": "hybrid", "stream_process": "StreamMetrics", "stream_timeout": 5},

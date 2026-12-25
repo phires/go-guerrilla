@@ -2,6 +2,7 @@ package guerrilla
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"io"
@@ -56,6 +57,75 @@ func captureStreams() (backends.BackendConfig, <-chan string, <-chan streamCaptu
 type streamWriteFunc func([]byte) (int, error)
 
 func (f streamWriteFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestHybridStreamHeadersAndCompression(t *testing.T) {
+	type observed struct {
+		headers    backends.StreamHeaders
+		ready      bool
+		compressed []byte
+	}
+	done := make(chan observed, 1)
+	backends.Svc.AddStreamProcessor("CaptureZlib", func(ctx context.Context, _ backends.MessageMetadata, next io.Writer) (backends.StreamProcessor, error) {
+		var buf bytes.Buffer
+		return &testStream{
+			Writer: io.MultiWriter(&buf, next),
+			commit: func() error {
+				h, ok := backends.StreamHeadersFromContext(ctx)
+				done <- observed{h, ok, buf.Bytes()}
+				return nil
+			},
+			abort: func() { done <- observed{} },
+		}, nil
+	})
+	sc := getMockServerConfig()
+	sc.LogFile, sc.EnableBinaryMIME = "off", true
+	w, r, wg, mails := captureSessionWith(t, sc, backends.BackendConfig{
+		"processing_mode": "hybrid",
+		"stream_process":  "StreamHeadersParser|StreamChecksum|StreamCompressor|CaptureZlib|StreamMetrics",
+		"save_process":    "HeadersParser|TestCapture",
+	})
+	expectTransferExtensions(t, w, r, true)
+	check := func(want, subject string, validHeader bool) {
+		t.Helper()
+		got := waitFor(t, done, "compressed stream")
+		if !got.ready || (got.headers.Err == nil) != validHeader || got.headers.Subject != subject {
+			t.Fatalf("unexpected stream headers: %+v", got.headers)
+		}
+		reader, err := zlib.NewReader(bytes.NewReader(got.compressed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(reader)
+		reader.Close()
+		if err != nil || string(data) != want {
+			t.Fatalf("zlib round trip failed for %d bytes: %v", len(want), err)
+		}
+	}
+	startMail(t, w, r)
+	expectReply(t, w, r, "DATA", "354")
+	const header = "Subject: =?UTF-8?Q?Gr=C3=BC=C3=9Fe?="
+	expectReply(t, w, r, header+"\r\n\r\n..test\r\n.", "250")
+	text := header + "\n\n.test\n"
+	check(text, "Grüße", true)
+
+	expectReply(t, w, r, "MAIL FROM:<> BODY=BINARYMIME", "250")
+	expectReply(t, w, r, "RCPT TO:<a@test.com>", "250")
+	binary := binaryMessage()
+	i := strings.Index(binary, "\r\n\r\n") + 3
+	expectRawReplies(t, w, r, bdatFrame(binary[:i], false)+bdatFrame(binary[i:], false)+"BDAT 0 LAST\r\n", "250", "250", "250")
+	check(binary, "binary", true)
+
+	// Missing headers must not interrupt compression or delivery.
+	startMail(t, w, r)
+	expectRawReplies(t, w, r, "BDAT 0 LAST\r\nQUIT\r\n", "250", "221")
+	check("", "", false)
+	waitFor(t, sessionEnd(wg), "end of session")
+	got := mails()
+	if len(got) != 3 || got[0].data != text || got[0].subject != "Grüße" ||
+		got[1].data != binary || got[1].subject != "binary" || got[2].data != "" || got[2].subject != "" {
+		t.Fatal("stream processors affected the classic delivery")
+	}
+}
 
 func TestHybridStreamMatchesClassicDataAndBDAT(t *testing.T) {
 	cfg, writes, results := captureStreams()

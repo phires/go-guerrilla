@@ -55,8 +55,9 @@ func (s *service) AddStreamProcessor(name string, pc StreamProcessorConstructor)
 }
 
 type streamConfig struct {
-	chain   []StreamProcessorConstructor
-	timeout time.Duration
+	chain        []StreamProcessorConstructor
+	timeout      time.Duration
+	parseHeaders bool
 }
 
 func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
@@ -96,9 +97,20 @@ func parseStreamConfig(cfg BackendConfig) (*streamConfig, error) {
 		}
 		sc.timeout = d
 	}
+	compressed := false
 	for name := range strings.SplitSeq(list, "|") {
 		name = strings.TrimSpace(name)
-		value, _ := streamProcessors.Load(strings.ToLower(name))
+		key := strings.ToLower(name)
+		switch key {
+		case "streamcompressor":
+			compressed = true
+		case "streamheadersparser":
+			if sc.parseHeaders || compressed {
+				return nil, errors.New("use StreamHeadersParser only once and before StreamCompressor")
+			}
+			sc.parseHeaders = true
+		}
+		value, _ := streamProcessors.Load(key)
 		pc, _ := value.(StreamProcessorConstructor)
 		if name == "" || pc == nil {
 			return nil, fmt.Errorf("stream processor [%s] not found", name)
@@ -181,6 +193,9 @@ func (gw *BackendGateway) OpenStream(e *mail.Envelope) *Observation {
 		meta.RcptTo = append(meta.RcptTo, e.RcptTo[i].String())
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, p.timeout)
+	if p.parseHeaders {
+		ctx = context.WithValue(ctx, streamHeadersKey{}, new(streamHeadersSlot))
+	}
 	o := &Observation{
 		id: meta.StreamID, ctx: ctx, cancel: cancel,
 		blocks: make(chan []byte, streamQueueSize), wait: streamWaitBudget,

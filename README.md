@@ -339,7 +339,7 @@ the SMTP delivery reply. To switch back, remove the four settings above.
   count and elapsed time. Match the info log entries using `stream_id`, which
   is unique within the running process. The initial `queue_id` can repeat or
   change during a save.
-* Both processors see the same input as `Envelope.Data`, before any delivery
+* The first processor sees the same input as `Envelope.Data`, before any delivery
   headers are added. DATA removes dot-stuffing and normalizes CRLF to LF.
   BDAT preserves all payload bytes, including BINARYMIME. A single stream spans
   all chunks through LAST.
@@ -352,6 +352,34 @@ the SMTP delivery reply. To switch back, remove the four settings above.
 * An observation can finish even if the subsequent save fails. Use this mode
   for diagnostics. A stream-only mode and mandatory observers are unsupported.
 
+#### Parsing headers and compressing the stream
+
+For a checksum of the original message and a byte count of the compressed
+message, add these settings to your existing `backend_config`.
+
+```json
+{
+    "processing_mode": "hybrid",
+    "stream_process": "StreamHeadersParser|StreamChecksum|StreamCompressor|StreamMetrics"
+}
+```
+
+`StreamHeadersParser` passes the bytes through unchanged. It buffers only
+the header through the first empty line and applies the same size, field
+count and subject decoding rules as `HeadersParser`. The observation log
+reports the number of distinct header names or a warning, without recording
+header values. Missing or invalid headers still allow compression and delivery.
+Configure this parser at most once, before `StreamCompressor`.
+
+`StreamCompressor` writes one zlib stream at `BestSpeed` across all blocks
+of a message. The next processor receives compressed bytes, including the
+final zlib checksum on completion. To measure the original size instead,
+place `StreamMetrics` before the compressor. The gateway discards the output
+of the last stream processor. The classic save chain still receives the
+original message and controls its own storage format.
+
+#### Custom stream processors
+
 To add a processor, register a [StreamProcessorConstructor](backends/stream.go)
 with `Daemon.AddStreamProcessor` before startup. The gateway creates a new
 chain for each message and passes each constructor a metadata snapshot.
@@ -361,6 +389,14 @@ processor can flush to the next. On reset, disconnect during receipt,
 rejected input, backend shutdown or failure, it calls `Abort` on all opened
 processors that have yet to commit. A processor that ignores cancellation
 can occupy a slot and delay backend shutdown until the shutdown timeout.
+
+When `StreamHeadersParser` is upstream, call
+`headers, ready := backends.StreamHeadersFromContext(ctx)` from `Write` or
+`Commit` with the constructor's context. Once `ready` is true, the snapshot
+contains `headers.Header` (MIME fields), `headers.Subject` (decoded subject)
+and `headers.Err` (any parse error). The parser publishes the result before
+forwarding the block containing the separator. If the separator never arrives,
+the error is available at the latest during downstream `Commit`.
 
 ### Object storage
 
