@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"strconv"
-	"strings"
 )
 
 const (
@@ -117,10 +116,10 @@ func (s *Parser) forwardPath() (err error) {
 		return err
 	}
 	// special case for forwardPath only - can just be addressed to postmaster
-	if i := strings.Index(strings.ToLower(s.LocalPart), postmasterLocalPart); i == 0 {
-		s.LocalPart = postmasterLocalPart
-		return nil // atExpected will be ignored, postmaster doesn't need @
-	}
+	//if i := strings.Index(strings.ToLower(s.LocalPart), postmasterLocalPart); i == 0 {
+	//	s.LocalPart = postmasterLocalPart
+	//	return nil // atExpected will be ignored, postmaster doesn't need @
+	//}
 	return err // it may return atExpected
 }
 
