@@ -115,8 +115,9 @@ type ServerTLSConfig struct {
 	// misspelled name silently leaves the server with weaker settings than the
 	// config asks for.
 	Protocols []string `json:"protocols,omitempty"`
-	// Ciphers selects cipher suites for TLS 1.2 and earlier. If empty, Go
-	// selects its defaults. Go always selects the TLS 1.3 cipher suites.
+	// Ciphers selects cipher suites for TLS 1.2 and earlier. Suites listed by
+	// tls.InsecureCipherSuites are rejected. Go selects the defaults when empty
+	// and always selects the TLS 1.3 cipher suites.
 	Ciphers []string `json:"ciphers,omitempty"`
 	// Curves limits the allowed key exchange groups. Leave empty to use Go's
 	// defaults, including hybrid post-quantum key exchange for TLS 1.3.
@@ -152,15 +153,14 @@ type ServerTLSConfig struct {
 	AlwaysOn bool `json:"tls_always_on,omitempty"`
 }
 
-// TLSCiphers maps configuration names to IDs. Recognize legacy suites for
-// explicit configurations without adding them to Go's defaults.
+// TLSCiphers maps Go's secure cipher suite names and their aliases to IDs.
 var TLSCiphers = func() map[string]uint16 {
 	names := map[string]uint16{
 		// Older configurations used these names without the SHA256 suffix.
 		"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305":   tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305": tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 	}
-	for _, suite := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+	for _, suite := range tls.CipherSuites() {
 		names[suite.Name] = suite.ID
 	}
 	return names
@@ -522,6 +522,9 @@ func (sc *ServerConfig) Validate() error {
 		if _, err := tls.LoadX509KeyPair(sc.TLS.PublicKeyFile, sc.TLS.PrivateKeyFile); err != nil {
 			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %v", sc.ListenInterface, err))
 		}
+		if err := sc.TLS.validateCiphers(); err != nil {
+			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %w", sc.ListenInterface, err))
+		}
 		if _, _, _, err := sc.TLS.clientAuth(); err != nil {
 			errs = append(errs, fmt.Errorf("cannot use TLS config for [%s], %v", sc.ListenInterface, err))
 		}
@@ -540,6 +543,25 @@ func (sc *ServerConfig) Validate() error {
 		return errs
 	}
 
+	return nil
+}
+
+// Reject the whole list before unknown names are skipped. Otherwise an
+// insecure-only list would silently fall back to Go's default cipher suites.
+func (stc *ServerTLSConfig) validateCiphers() error {
+	if len(stc.Ciphers) == 0 {
+		return nil
+	}
+	insecure := tls.InsecureCipherSuites()
+	for _, name := range stc.Ciphers {
+		// Check IDs too, since callers can add aliases to the exported map.
+		id := TLSCiphers[name]
+		for _, suite := range insecure {
+			if name == suite.Name || id == suite.ID {
+				return fmt.Errorf("insecure cipher suite %q in tls.ciphers", name)
+			}
+		}
+	}
 	return nil
 }
 

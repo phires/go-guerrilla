@@ -347,6 +347,65 @@ func TestTLSCipherNames(t *testing.T) {
 	}
 }
 
+func TestTLSRejectsInsecureCipherSuites(t *testing.T) {
+	p := newTestPKI(t)
+	for _, suite := range tls.InsecureCipherSuites() {
+		t.Run(suite.Name, func(t *testing.T) {
+			if _, ok := TLSCiphers[suite.Name]; ok {
+				t.Error("insecure suite is listed as an available cipher")
+			}
+			sc := p.serverConfig(t)
+			sc.TLS.Ciphers = []string{suite.Name}
+			if err := sc.Validate(); err == nil || !strings.Contains(err.Error(), suite.Name) {
+				t.Errorf("Validate should reject %s, got %v", suite.Name, err)
+			}
+			if _, _, err := testServer(t, sc); err == nil || !strings.Contains(err.Error(), suite.Name) {
+				t.Errorf("newServer should reject %s, got %v", suite.Name, err)
+			}
+		})
+	}
+}
+
+func TestTLSInsecureCipherReload(t *testing.T) {
+	p := newTestPKI(t)
+	sc := p.serverConfig(t)
+	sc.ListenInterface = "127.0.0.1:0"
+	sc.TLS.AlwaysOn, sc.TLS.StartTLSOn = true, false
+	const allowed = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+	const rejected = "TLS_RSA_WITH_RC4_128_SHA"
+	sc.TLS.Ciphers = []string{allowed}
+	d := Daemon{Config: &AppConfig{LogFile: sc.LogFile, Servers: []ServerConfig{*sc}}}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Shutdown)
+	s, err := d.g.(*guerrilla).findServer(sc.ListenInterface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.tlsConfigStore.Load().(*tls.Config)
+	sc.TLS.Ciphers = []string{allowed, rejected}
+	err = d.ReloadConfig(AppConfig{LogFile: sc.LogFile, Servers: []ServerConfig{*sc}})
+	if err == nil || !strings.Contains(err.Error(), rejected) {
+		t.Fatalf("reload should reject the entire mixed list, got %v", err)
+	}
+	if got := d.Config.Servers[0].TLS.Ciphers; len(got) != 1 || got[0] != allowed || s.tlsConfigStore.Load() != before {
+		t.Fatal("rejected reload changed the active TLS settings")
+	}
+
+	// A new TLS 1.2 connection must still negotiate the configured suite.
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", s.getListener().Addr().String(), &tls.Config{
+		RootCAs: p.caPool, ServerName: "mx.example.com", MaxVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := tls.CipherSuiteName(conn.ConnectionState().CipherSuite); got != allowed {
+		t.Fatalf("negotiated %s after rejected reload, want %s", got, allowed)
+	}
+}
+
 func TestTLSDefaultMinimum(t *testing.T) {
 	p := newTestPKI(t)
 	for _, v := range []uint16{tls.VersionTLS11, tls.VersionTLS12} {

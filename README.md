@@ -268,7 +268,11 @@ upgrade. Implicit TLS starts the handshake before the SMTP greeting.
   sample, remove its classical-only `curves` list and any TLS 1.2 maximum.
   An explicit list replaces Go's defaults and can include `X25519MLKEM768`.
 * Omit `tls.ciphers` to use Go's defaults. This setting only controls TLS 1.2
-  and earlier. Go selects TLS 1.3 cipher suites automatically.
+  and earlier. Go selects TLS 1.3 cipher suites automatically. If any entry
+  appears in [Go's insecure cipher suite list](https://pkg.go.dev/crypto/tls#InsecureCipherSuites),
+  the listener rejects the configuration, even if other entries are valid.
+  Remove those entries before upgrading. A rejected reload keeps the previous
+  TLS settings active.
 
 At debug level, look for `key exchange=X25519MLKEM768` to confirm a hybrid
 handshake. This protects the connection to this listener. Certificate

@@ -196,6 +196,9 @@ func newServer(sc *ServerConfig, b backends.Backend, mainlog log.Logger) (*serve
 func (s *server) configureTLS() error {
 	sConfig := s.configStore.Load().(ServerConfig)
 	if sConfig.TLS.AlwaysOn || sConfig.TLS.StartTLSOn {
+		if err := sConfig.TLS.validateCiphers(); err != nil {
+			return err
+		}
 		cert, err := tls.LoadX509KeyPair(sConfig.TLS.PublicKeyFile, sConfig.TLS.PrivateKeyFile)
 		if err != nil {
 			return fmt.Errorf("error while loading the certificate: %s", err)
